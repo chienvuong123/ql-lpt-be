@@ -44,13 +44,15 @@ module.exports = {
       next(err);
     }
   },
-  ktThongKe: wrap(() => keToan.thongKe(), "Lấy thống kê kế toán thành công"),
+  ktThongKe: wrap((req) => keToan.thongKe(req.query), "Lấy thống kê kế toán thành công"),
   ktSoPhieu: wrap(() => keToan.xemSoPhieu(), "Lấy số phiếu thu thành công"),
   ktChiTiet: wrap((req) => keToan.chiTiet(req.params.id), "Lấy thông tin học viên thành công"),
   ktDot: wrap(() => keToan.danhSachDot(), "Lấy danh sách đợt gửi thành công"),
   ktChiTietDot: wrap((req) => keToan.chiTietDot(req.params.id), "Lấy đợt gửi thành công"),
   ktDuyetDot: wrap((req) => keToan.duyetDot(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt thu"),
   ktThuPhi: wrap((req) => keToan.thuPhi(req.params.id, req.body, nguoiThaoTac(req)), "Đã xác nhận thu phí"),
+  ktChietKhau: wrap((req) => keToan.datChietKhau(req.params.id, req.body, nguoiThaoTac(req), "ke_toan"), "Đã cập nhật chiết khấu"),
+  chietKhau: wrap((req) => keToan.datChietKhau(req.params.id, req.body, nguoiThaoTac(req), "tiep_sinh"), "Đã cập nhật chiết khấu"),
   // Đào tạo — xếp lớp
   xlLop: wrap((req) => xepLop.danhSachLop(req.query), "Lấy danh sách lớp thành công"),
   xlTaoLop: wrap((req) => xepLop.taoLop(req.body, nguoiThaoTac(req)), "Đã tạo lớp"),

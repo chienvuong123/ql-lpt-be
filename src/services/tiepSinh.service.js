@@ -222,6 +222,15 @@ function ensureTables() {
       -- Kế toán duyệt thu -> khoá dữ liệu hồ sơ (tiếp sinh không sửa được nữa)
       IF COL_LENGTH('${TABLE}', 'kt_duyet_at') IS NULL ALTER TABLE ${TABLE} ADD kt_duyet_at DATETIME NULL;
       IF COL_LENGTH('${TABLE}', 'kt_nguoi_duyet') IS NULL ALTER TABLE ${TABLE} ADD kt_nguoi_duyet NVARCHAR(255) NULL;
+      -- Học viên vào lớp đã khai giảng -> khoá dữ liệu hồ sơ (thay cho mốc kế toán duyệt thu)
+      IF COL_LENGTH('${TABLE}', 'khai_giang_at') IS NULL ALTER TABLE ${TABLE} ADD khai_giang_at DATETIME NULL;
+      -- Chiết khấu (giảm trừ lệ phí, VNĐ) — tiếp sinh hoặc kế toán nhập
+      IF COL_LENGTH('${TABLE}', 'chiet_khau') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau INT NOT NULL DEFAULT 0;
+      IF COL_LENGTH('${TABLE}', 'chiet_khau_phong') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_phong NVARCHAR(50) NULL;
+      IF COL_LENGTH('${TABLE}', 'chiet_khau_nguoi') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_nguoi NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TABLE}', 'chiet_khau_at') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_at DATETIME NULL;
+      -- Mã hồ sơ cũ (yyMMddXXXX) giữ lại để QR đã in vẫn quét được
+      IF COL_LENGTH('${TABLE}', 'ma_ho_so_cu') IS NULL ALTER TABLE ${TABLE} ADD ma_ho_so_cu VARCHAR(30) NULL;
       -- Mã đợt gửi: TS + yyMMddHHmmss (thời điểm gửi)
       IF COL_LENGTH('${NOP_KT_TABLE}', 'ma_dot') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD ma_dot VARCHAR(30) NULL;
     `);
@@ -233,11 +242,38 @@ function ensureTables() {
       JOIN (SELECT id, ROW_NUMBER() OVER (PARTITION BY FORMAT(created_at, 'yyMMddHHmmss') ORDER BY id) AS rn FROM ${NOP_KT_TABLE}) x ON x.id = n.id
       WHERE n.ma_dot IS NULL OR n.ma_dot LIKE 'TS-%';
     `);
+    await doiMaHoSoCu(pool);
   })().catch((err) => {
     _initPromise = null;
     throw err;
   });
   return _initPromise;
+}
+
+/**
+ * Mã hồ sơ: TS- + yyMMddHHmmss theo thời gian khai (vd TS-261127143805). Trùng giây -> lùi sang giây kế tiếp còn trống.
+ * Hồ sơ mã kiểu cũ (yyMMddXXXX, TSyyMMddHHmmss) được đổi sang mã mới, mã cũ lưu ở ma_ho_so_cu.
+ */
+async function doiMaHoSoCu(pool) {
+  const cu = await pool.request().query(`
+    SELECT id, ma_ho_so, CONVERT(varchar(19), COALESCE(thoi_gian_khai, created_at), 120) AS tg
+    FROM ${TABLE} WHERE ma_ho_so IS NULL OR ma_ho_so NOT LIKE 'TS-%' ORDER BY COALESCE(thoi_gian_khai, created_at), id`);
+  if (!cu.recordset.length) return;
+  const daCo = new Set((await pool.request().query(`SELECT ma_ho_so FROM ${TABLE} WHERE ma_ho_so LIKE 'TS-%'`)).recordset.map((x) => x.ma_ho_so));
+  for (const hs of cu.recordset) {
+    const t = new Date(`${hs.tg.replace(" ", "T")}Z`); // coi như UTC để cộng giây, định dạng lại y nguyên
+    let ma;
+    for (;;) {
+      const s = t.toISOString();
+      ma = `TS-${s.slice(2, 4)}${s.slice(5, 7)}${s.slice(8, 10)}${s.slice(11, 13)}${s.slice(14, 16)}${s.slice(17, 19)}`;
+      if (!daCo.has(ma)) break;
+      t.setUTCSeconds(t.getUTCSeconds() + 1);
+    }
+    daCo.add(ma);
+    await pool.request().input("id", mssql.Int, hs.id).input("ma", mssql.VarChar(30), ma).input("cu", mssql.VarChar(30), hs.ma_ho_so)
+      .query(`UPDATE ${TABLE} SET ma_ho_so = @ma, ma_ho_so_cu = ISNULL(ma_ho_so_cu, @cu) WHERE id = @id`);
+  }
+  console.log(`[tiepSinh] đổi ${cu.recordset.length} mã hồ sơ sang định dạng TS-yyMMddHHmmss`);
 }
 
 function httpError(status, message) {
@@ -420,7 +456,9 @@ const SELECT_COLUMNS = `
   CONVERT(varchar(19), created_at, 120) AS created_at,
   CONVERT(varchar(19), updated_at, 120) AS updated_at,
   CONVERT(varchar(19), nop_kt_at, 120) AS nop_kt_at,
-  CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet`;
+  CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet,
+  CONVERT(varchar(19), khai_giang_at, 120) AS khai_giang_at,
+  chiet_khau, chiet_khau_phong, chiet_khau_nguoi, CONVERT(varchar(19), chiet_khau_at, 120) AS chiet_khau_at`;
 
 async function addLog(pool, hoSoId, hanhDong, noiDung, nguoi) {
   await pool
@@ -433,10 +471,10 @@ async function addLog(pool, hoSoId, hanhDong, noiDung, nguoi) {
     .catch((err) => console.error("[tiepSinh] log:", err.message));
 }
 
-/** Kế toán đã duyệt thu -> dữ liệu hồ sơ bị khoá */
+/** Học viên đã vào lớp đã khai giảng -> dữ liệu hồ sơ bị khoá (kế toán duyệt thu KHÔNG khoá nữa) */
 function chanKhoaKeToan(hs) {
-  if (hs?.kt_duyet_at) {
-    throw httpError(423, `Hồ sơ ${hs.ma_ho_so} đã được kế toán duyệt thu — dữ liệu đã khoá, không thể chỉnh sửa`);
+  if (hs?.khai_giang_at) {
+    throw httpError(423, `Hồ sơ ${hs.ma_ho_so} đã vào khoá học (đã khai giảng) — dữ liệu đã khoá, không thể chỉnh sửa`);
   }
 }
 
@@ -502,7 +540,7 @@ async function list(query = {}) {
   }
   if (query.search && String(query.search).trim()) {
     req.input("q", mssql.NVarChar(255), `%${String(query.search).trim()}%`);
-    where.push("(ho_ten LIKE @q OR cccd LIKE @q OR ma_ho_so LIKE @q OR dien_thoai LIKE @q)");
+    where.push("(ho_ten LIKE @q OR cccd LIKE @q OR ma_ho_so LIKE @q OR ma_ho_so_cu LIKE @q OR dien_thoai LIKE @q)");
   }
 
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -646,10 +684,15 @@ async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = n
       SELECT COALESCE(MAX(so_thu_tu), 0) + 1 FROM ${TABLE} WITH (UPDLOCK, HOLDLOCK)
       WHERE thoi_gian_khai >= @ngay AND thoi_gian_khai < DATEADD(day, 1, @ngay) AND id <> @id
     );
-    UPDATE ${TABLE}
-      SET so_thu_tu = @stt,
-          ma_ho_so = CONCAT(FORMAT(@ngay, 'yyMMdd'), RIGHT('0000' + CAST(@stt AS VARCHAR(10)), 4))
-      WHERE id = @id;
+    -- Mã hồ sơ: TS- + yyMMddHHmmss theo thời gian khai; trùng giây -> giây kế tiếp còn trống
+    DECLARE @t DATETIME = (SELECT thoi_gian_khai FROM ${TABLE} WHERE id = @id);
+    DECLARE @ma VARCHAR(30) = CONCAT('TS-', FORMAT(@t, 'yyMMddHHmmss'));
+    WHILE EXISTS (SELECT 1 FROM ${TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ho_so = @ma AND id <> @id)
+    BEGIN
+      SET @t = DATEADD(second, 1, @t);
+      SET @ma = CONCAT('TS-', FORMAT(@t, 'yyMMddHHmmss'));
+    END
+    UPDATE ${TABLE} SET so_thu_tu = @stt, ma_ho_so = @ma WHERE id = @id;
     SELECT @id AS id;
   `);
   return r.recordset[0].id;
@@ -862,6 +905,7 @@ async function remove(id, nguoi = null) {
   chanKhoaKeToan(current);
   if (!current) throw httpError(404, "Không tìm thấy hồ sơ");
   if (current.trang_thai === TRANG_THAI.DA_IN) throw httpError(400, "Không xoá được hồ sơ đã in");
+  if (current.kt_duyet_at || current.nop_kt_at) throw httpError(400, "Hồ sơ đã nộp / đã thu ở kế toán, không xoá được");
   if (current.tien_duoc_chuyen > 0) throw httpError(400, "Hồ sơ đang nhận tiền chuyển từ HV khác, không xoá được");
   const duLieu = { ...current };
   delete duLieu.thieu_truong;
@@ -1091,7 +1135,8 @@ async function chuyenPhiKham(id, body = {}, nguoi = null) {
 async function boHoc(id, body = {}, nguoi = null) {
   await ensureTables();
   const pool = await connectSQL();
-  const a = await layHoSo(id);
+  const a = await getById(id); // không chặn khoá khai giảng
+  if (!a) throw httpError(404, "Không tìm thấy hồ sơ");
   canDaDuyet(a);
   const lyDo = String(body.ly_do || "").trim();
   if (!lyDo) throw httpError(400, "Vui lòng nhập lý do bỏ học");
@@ -1118,7 +1163,7 @@ async function boHoc(id, body = {}, nguoi = null) {
 
 // ─── Nộp kế toán ─────────────────────────────────────
 // Hồ sơ đủ điều kiện = đã duyệt (đã thu tiền), chưa gửi kế toán. Ngày đóng tiền = thời điểm duyệt.
-const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, gplx_hang,
+const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, chiet_khau, gplx_hang,
   can_bo_sung_sau, ly_do_bo_sung, trang_thai, nguoi_duyet, cccd, dien_thoai, dau_moi,
   CONVERT(varchar(10), ngay_sinh, 23) AS ngay_sinh,
   CONVERT(varchar(19), duyet_at, 120) AS duyet_at`;
@@ -1127,7 +1172,8 @@ function rowNopKt(hs, cfg) {
   const daDuyet = DA_DUYET_XONG.includes(hs.trang_thai);
   const t = tinhPhaiThu(hs, cfg);
   const giaGoc = soTien(cfg[GIA_KEY[hs.loai_hinh]]);
-  const soTienThu = t.tong === null ? null : t.tong - (Number(hs.tien_duoc_chuyen) || 0);
+  const chietKhau = Number(hs.chiet_khau) || 0;
+  const soTienThu = t.tong === null ? null : Math.max(0, t.tong - (Number(hs.tien_duoc_chuyen) || 0) - chietKhau);
   return {
     id: hs.id,
     ma_ho_so: hs.ma_ho_so,
@@ -1146,6 +1192,7 @@ function rowNopKt(hs, cfg) {
     giam_tru: giaGoc !== null && t.hocPhi !== null && soTien(hs.tong_thu) === null ? giaGoc - t.hocPhi : 0,
     phi_kham: t.phiKham,
     duoc_chuyen: Number(hs.tien_duoc_chuyen) || 0,
+    chiet_khau: chietKhau,
     nhap_tay: soTien(hs.tong_thu),
     da_duyet: daDuyet,
     // hợp lệ: đã duyệt, hồ sơ đầy đủ (không duyệt có điều kiện) và đã có số tiền

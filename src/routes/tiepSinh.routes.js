@@ -24,6 +24,7 @@ router.get("/ke-toan/ho-so", c.ktList);
 router.get("/ke-toan/so-phieu", c.ktSoPhieu);
 router.get("/ke-toan/ho-so/:id", c.ktChiTiet);
 router.post("/ke-toan/ho-so/:id/thu-phi", c.ktThuPhi);
+router.put("/ke-toan/ho-so/:id/chiet-khau", c.ktChietKhau);
 router.get("/ke-toan/dot", c.ktDot);
 router.get("/ke-toan/dot/:id", c.ktChiTietDot);
 router.post("/ke-toan/dot/:id/duyet", c.ktDuyetDot);
@@ -75,5 +76,6 @@ router.post("/ho-so/:id/chuyen-hoc-phi", c.chuyenHocPhi);
 router.post("/ho-so/:id/chuyen-hang", c.chuyenHang);
 router.post("/ho-so/:id/chuyen-phi-kham", c.chuyenPhiKham);
 router.post("/ho-so/:id/bo-hoc", c.boHoc);
+router.put("/ho-so/:id/chiet-khau", c.chietKhau);
 
 module.exports = router;

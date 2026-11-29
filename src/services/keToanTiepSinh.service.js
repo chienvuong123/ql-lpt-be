@@ -78,7 +78,8 @@ const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.
   h.nop_kt_so_tien AS phai_thu, t.da_thu, h.trang_thai, CONVERT(varchar(19), h.kt_duyet_at, 120) AS kt_duyet_at,
   CONVERT(varchar(19), h.duyet_at, 120) AS duyet_at,
   CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at,
-  CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS lan_thu_cuoi`;
+  CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS lan_thu_cuoi,
+  h.chiet_khau, h.chiet_khau_phong, h.chiet_khau_nguoi, CONVERT(varchar(19), h.chiet_khau_at, 120) AS chiet_khau_at`;
 
 const withTrangThai = (r) => ({ ...r, trang_thai_thu: trangThaiThu(r), con_lai: r.phai_thu === null ? null : Math.max(0, r.phai_thu - r.da_thu) });
 
@@ -97,20 +98,20 @@ async function boSungPhaiThu(pool, rows) {
 }
 
 /**
- * Hồ sơ đã gửi nhưng kế toán CHƯA duyệt: tiếp sinh vẫn sửa được (đổi loại hình, GPLX, chuyển tiền...)
+ * Hồ sơ đã gửi kế toán, lớp chưa khai giảng: tiếp sinh vẫn sửa được (đổi loại hình, GPLX, chuyển tiền... — kể cả sau khi kế toán đã thu)
  * -> cập nhật lại số phải thu theo dữ liệu hiện tại trước khi kế toán xem.
  */
 async function dongBoPhaiThu() {
   const pool = await connectSQL();
   const [r, cfg] = await Promise.all([
-    pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_so_tien FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL AND kt_duyet_at IS NULL`),
+    pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_so_tien FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL AND khai_giang_at IS NULL`),
     getCauHinh(),
   ]);
   for (const hs of r.recordset) {
     const moi = rowNopKt(hs, cfg).so_tien;
     if (moi === hs.nop_kt_so_tien) continue;
     await pool.request().input("id", mssql.Int, hs.id).input("st", mssql.Int, moi)
-      .query(`UPDATE ${TABLE} SET nop_kt_so_tien = @st WHERE id = @id AND kt_duyet_at IS NULL`);
+      .query(`UPDATE ${TABLE} SET nop_kt_so_tien = @st WHERE id = @id AND khai_giang_at IS NULL`);
   }
 }
 
@@ -124,21 +125,32 @@ async function danhSach(query = {}) {
   const req = pool.request();
   if (query.search && String(query.search).trim()) {
     req.input("q", mssql.NVarChar(255), `%${String(query.search).trim()}%`);
-    base.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.dien_thoai LIKE @q)");
+    base.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.ma_ho_so_cu LIKE @q OR h.dien_thoai LIKE @q)");
   }
   const where = [...base];
   if (TRANG_THAI_SQL[query.tab]) where.push(TRANG_THAI_SQL[query.tab]);
+  // Lọc theo kỳ: chỉ áp cho "Đã thu" — có phiếu thu trong khoảng ngày
+  let daThuKy = TRANG_THAI_SQL.da_thu;
+  let kyApply = "";
+  if (query.tu || query.den) {
+    const ky = docKy(query);
+    req.input("ktu", mssql.VarChar(10), ky.tu).input("kden", mssql.VarChar(10), ky.den);
+    kyApply = `OUTER APPLY (SELECT COUNT(*) AS so_phieu_ky FROM ${PHIEU_TABLE} pk WITH (NOLOCK) WHERE pk.ho_so_id = h.id
+      AND pk.created_at >= CONVERT(date, @ktu, 23) AND pk.created_at < DATEADD(day, 1, CONVERT(date, @kden, 23))) k`;
+    daThuKy = "k.so_phieu_ky > 0";
+    if (query.tab === "da_thu") where.push(daThuKy);
+  }
   req.input("offset", mssql.Int, (page - 1) * limit).input("limit", mssql.Int, limit);
   const r = await req.query(`
     SELECT
       COUNT(*) AS danh_sach,
       SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} THEN 1 ELSE 0 END) AS cong_no,
-      SUM(CASE WHEN ${TRANG_THAI_SQL.da_thu} THEN 1 ELSE 0 END) AS da_thu
-    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${base.join(" AND ")};
+      SUM(CASE WHEN ${daThuKy} THEN 1 ELSE 0 END) AS da_thu
+    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} ${kyApply} WHERE ${base.join(" AND ")};
 
-    SELECT COUNT(*) AS total FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${where.join(" AND ")};
+    SELECT COUNT(*) AS total FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} ${kyApply} WHERE ${where.join(" AND ")};
 
-    SELECT ${ROW_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    SELECT ${ROW_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} ${kyApply}
     WHERE ${where.join(" AND ")}
     ORDER BY COALESCE(h.nop_kt_at, h.created_at) DESC, h.id DESC
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
@@ -152,12 +164,26 @@ async function danhSach(query = {}) {
   };
 }
 
-async function thongKe() {
+/** Khoảng thời gian lọc: { tu, den } dạng YYYY-MM-DD (gồm cả ngày đến); thiếu -> hôm nay */
+function docKy(query = {}) {
+  const ok = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ""));
+  const homNay = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+  const tu = ok(query.tu) ? query.tu : homNay;
+  const den = ok(query.den) ? query.den : tu;
+  return tu <= den ? { tu, den } : { tu: den, den: tu };
+}
+
+async function thongKe(query = {}) {
   await ensureTables();
   await dongBoPhaiThu();
   const pool = await connectSQL();
-  const r = await pool.request().query(`
+  const ky = docKy(query);
+  const r = await pool.request().input("tu", mssql.VarChar(10), ky.tu).input("den", mssql.VarChar(10), ky.den).query(`
     DECLARE @d DATE = CAST(GETDATE() AS DATE);
+    -- kỳ đang xem [@k0, @k1) và kỳ trước cùng độ dài [@t0, @k0)
+    DECLARE @k0 DATE = CONVERT(date, @tu, 23);
+    DECLARE @k1 DATE = DATEADD(day, 1, CONVERT(date, @den, 23));
+    DECLARE @t0 DATE = DATEADD(day, -DATEDIFF(day, @k0, @k1), @k0);
     DECLARE @d1 DATE = DATEADD(day, 1, @d);
     DECLARE @y DATE = DATEADD(day, -1, @d);
     DECLARE @m0 DATE = DATEFROMPARTS(YEAR(@d), MONTH(@d), 1);
@@ -168,6 +194,11 @@ async function thongKe() {
     SELECT
       SUM(CASE WHEN h.nop_kt_at IS NOT NULL THEN 1 ELSE 0 END) AS da_duyet,
       SUM(CASE WHEN h.nop_kt_at >= @d THEN 1 ELSE 0 END) AS da_duyet_hom_nay,
+      -- theo kỳ đang lọc (thẻ KPI) và kỳ trước cùng độ dài
+      SUM(CASE WHEN h.nop_kt_at >= @k0 AND h.nop_kt_at < @k1 THEN 1 ELSE 0 END) AS da_duyet_ky,
+      SUM(CASE WHEN h.nop_kt_at >= @t0 AND h.nop_kt_at < @k0 THEN 1 ELSE 0 END) AS da_duyet_ky_truoc,
+      SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @k0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k1 THEN 1 ELSE 0 END) AS cho_thu_ky,
+      SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @t0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k0 THEN 1 ELSE 0 END) AS cho_thu_ky_truoc,
       -- chờ thu phí = công nợ (chưa thu đồng nào)
       SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} THEN 1 ELSE 0 END) AS cho_thu,
       SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @d THEN 1 ELSE 0 END) AS cho_thu_hom_nay,
@@ -183,13 +214,17 @@ async function thongKe() {
 
     -- 1: tiền thu
     SELECT
+      COUNT(DISTINCT CASE WHEN created_at >= @k0 AND created_at < @k1 THEN ho_so_id END) AS hv_thu_ky,
+      COUNT(DISTINCT CASE WHEN created_at >= @t0 AND created_at < @k0 THEN ho_so_id END) AS hv_thu_ky_truoc,
+      ISNULL(SUM(CASE WHEN created_at >= @k0 AND created_at < @k1 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_ky,
+      ISNULL(SUM(CASE WHEN created_at >= @t0 AND created_at < @k0 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_ky_truoc,
       COUNT(DISTINCT CASE WHEN created_at >= @d THEN ho_so_id END) AS hv_thu_hom_nay,
       COUNT(DISTINCT CASE WHEN created_at >= @y AND created_at < @d THEN ho_so_id END) AS hv_thu_hom_qua,
       ISNULL(SUM(CASE WHEN created_at >= @d THEN CAST(so_tien AS BIGINT) END), 0) AS tien_hom_nay,
       ISNULL(SUM(CASE WHEN created_at >= @y AND created_at < @d THEN CAST(so_tien AS BIGINT) END), 0) AS tien_hom_qua,
       ISNULL(SUM(CASE WHEN created_at >= @m0 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang,
       ISNULL(SUM(CASE WHEN created_at >= @pm0 AND created_at < @pmCut THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang_truoc_cung_ky
-    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= @pm0;
+    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END;
 
     -- 2: tiền thu theo ngày trong tháng (biểu đồ)
     SELECT CONVERT(varchar(10), CAST(created_at AS DATE), 23) AS ngay, SUM(CAST(so_tien AS BIGINT)) AS tien
@@ -201,7 +236,20 @@ async function thongKe() {
       (SELECT COUNT(*) FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL) AS tong
     FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL
     GROUP BY ISNULL(loai_hinh, hang) ORDER BY COUNT(*) DESC;
+
+    -- 4: hồ sơ chờ thu trong kỳ (để tính số tiền chờ thu)
+    SELECT h.id, h.nop_kt_so_tien AS phai_thu, CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at
+    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    WHERE ${PHAM_VI_SQL} AND ${TRANG_THAI_SQL.cong_no}
+      AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @k0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k1;
   `);
+  // Hồ sơ chưa trình KT chưa chốt số phải thu -> tính theo dữ liệu hiện tại (theo lô, tránh giới hạn tham số SQL)
+  const choThu = r.recordsets[4];
+  let tienChoThu = 0;
+  for (let i = 0; i < choThu.length; i += 1000) {
+    const lo = await boSungPhaiThu(pool, choThu.slice(i, i + 1000));
+    tienChoThu += lo.reduce((s, x) => s + Number(x.phai_thu || 0), 0);
+  }
   const pct = (a, b) => (b ? Math.round(((a - b) / b) * 100) : null);
   const tien = r.recordsets[1][0] || {};
   const top = r.recordsets[3][0] || null;
@@ -214,8 +262,16 @@ async function thongKe() {
     ...tien,
     tien_hom_nay: Number(tien.tien_hom_nay || 0),
     tien_thang: Number(tien.tien_thang || 0),
-    pct_hv_thu: pct(tien.hv_thu_hom_nay, tien.hv_thu_hom_qua),
-    pct_tien: pct(Number(tien.tien_hom_nay), Number(tien.tien_hom_qua)),
+    // theo kỳ đang lọc (so với kỳ trước cùng độ dài)
+    ky,
+    tien_ky: Number(tien.tien_ky || 0),
+    pct_hv_thu: pct(tien.hv_thu_ky, tien.hv_thu_ky_truoc),
+    da_duyet_ky: the.da_duyet_ky || 0,
+    cho_thu_ky: the.cho_thu_ky || 0,
+    tien_cho_thu_ky: tienChoThu,
+    pct_da_duyet: pct(the.da_duyet_ky || 0, the.da_duyet_ky_truoc || 0),
+    pct_cho_thu: pct(the.cho_thu_ky || 0, the.cho_thu_ky_truoc || 0),
+    pct_tien: pct(Number(tien.tien_ky), Number(tien.tien_ky_truoc)),
     pct_thang: pct(Number(tien.tien_thang), Number(tien.tien_thang_truoc_cung_ky)),
     bieu_do: r.recordsets[2].map((x) => ({ ngay: x.ngay, tien: Number(x.tien) })),
     top_khoa: top ? { ten: top.ten, so_luong: top.so_luong, ty_le: top.tong ? Math.round((top.so_luong / top.tong) * 100) : 0 } : null,
@@ -339,6 +395,42 @@ async function thuPhi(id, body = {}, nguoi) {
     return ins.recordset[0];
   });
   return { phieu, ho_so: await chiTiet(id) };
+}
+
+/**
+ * Chiết khấu (giảm trừ lệ phí): { so_tien } VNĐ, 0 = bỏ chiết khấu. Tiếp sinh và kế toán dùng chung.
+ * Phải thu mới = tổng phải thu − tiền được chuyển − chiết khấu; không được thấp hơn số đã thu.
+ */
+async function datChietKhau(id, body = {}, nguoi, phong) {
+  await ensureTables();
+  const ck = Number(String(body.so_tien ?? "").replace(/[^\d]/g, "")) || 0;
+  const tenPhong = phong === "ke_toan" ? "Kế toán" : "Tiếp sinh";
+  await trongGiaoDich(async (tx, log) => {
+    const hs = await layHoSoKt(id, new mssql.Request(tx));
+    const [ns, cfg] = await Promise.all([
+      new mssql.Request(tx).input("id", mssql.Int, hs.id).query(`SELECT ${NOP_KT_COLUMNS}, khai_giang_at FROM ${TABLE} WHERE id = @id`),
+      getCauHinh(),
+    ]);
+    if (ns.recordset[0]?.khai_giang_at) throw httpError(423, `Hồ sơ ${hs.ma_ho_so} đã vào khoá học (đã khai giảng) — không sửa chiết khấu được`);
+    const goc = rowNopKt({ ...ns.recordset[0], chiet_khau: 0 }, cfg).so_tien;
+    if (goc === null) throw httpError(400, "Hồ sơ chưa có giá — chưa nhập chiết khấu được");
+    if (ck > goc) throw httpError(400, `Chiết khấu vượt số phải thu (${goc.toLocaleString("vi-VN")} đ)`);
+    const phaiThuMoi = goc - ck;
+    if (phaiThuMoi < (hs.da_thu || 0)) {
+      throw httpError(400, `Học viên đã đóng ${hs.da_thu.toLocaleString("vi-VN")} đ — chiết khấu tối đa ${(goc - hs.da_thu).toLocaleString("vi-VN")} đ`);
+    }
+    await new mssql.Request(tx).input("id", mssql.Int, hs.id).input("ck", mssql.Int, ck)
+      .input("ph", mssql.NVarChar(50), ck ? tenPhong : null).input("ng", mssql.NVarChar(255), ck ? nguoi || null : null)
+      .input("st", mssql.Int, phaiThuMoi)
+      .query(`UPDATE ${TABLE} SET chiet_khau = @ck, chiet_khau_phong = @ph, chiet_khau_nguoi = @ng,
+                chiet_khau_at = CASE WHEN @ck > 0 THEN GETDATE() ELSE NULL END,
+                nop_kt_so_tien = CASE WHEN nop_kt_at IS NULL THEN nop_kt_so_tien ELSE @st END, updated_at = GETDATE()
+              WHERE id = @id`);
+    await log(hs.id, "chiet_khau",
+      ck ? `${tenPhong} giảm trừ lệ phí ${ck.toLocaleString("vi-VN")} đ — phải thu còn ${phaiThuMoi.toLocaleString("vi-VN")} đ`
+        : `${tenPhong} bỏ chiết khấu — phải thu ${phaiThuMoi.toLocaleString("vi-VN")} đ`, nguoi, { soTien: -ck });
+  });
+  return chiTiet(id);
 }
 
 // ─── Đợt gửi từ Phòng Tiếp sinh: kế toán duyệt thu theo đợt ─────────────
@@ -489,4 +581,4 @@ async function duyetDot(id, body = {}, nguoi) {
   };
 }
 
-module.exports = { danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, danhSachDot, chiTietDot, duyetDot, HINH_THUC };
+module.exports = { danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, HINH_THUC };

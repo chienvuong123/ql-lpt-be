@@ -63,6 +63,9 @@ function ensureTables() {
       IF COL_LENGTH('${LOP_TABLE}', 'nguoi_khai_giang') IS NULL ALTER TABLE ${LOP_TABLE} ADD nguoi_khai_giang NVARCHAR(255) NULL;
     `);
     await pool.request().query(`
+      UPDATE h SET khai_giang_at = l.khai_giang_at
+      FROM ${TABLE} h JOIN ${LOP_TABLE} l ON l.id = h.lop_id
+      WHERE l.khai_giang_at IS NOT NULL AND h.khai_giang_at IS NULL;
       IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_${TABLE}_lop_id')
         CREATE INDEX IX_${TABLE}_lop_id ON ${TABLE}(lop_id);
     `);
@@ -202,7 +205,7 @@ async function duDieuKien(query = {}) {
   const where = [DU_DIEU_KIEN, "h.lop_id IS NULL"];
   if (chuoi(query.search)) {
     req.input("q", mssql.NVarChar(255), `%${chuoi(query.search)}%`);
-    where.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.dien_thoai LIKE @q)");
+    where.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.ma_ho_so_cu LIKE @q OR h.dien_thoai LIKE @q)");
   }
   for (const [k, col] of [["co_so", "h.dia_diem_hoc"], ["hang", "h.hang"], ["dau_moi", "h.dau_moi"]]) {
     if (chuoi(query[k])) {
@@ -304,7 +307,8 @@ async function traCuu(ma) {
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     LEFT JOIN ${DAU_MOI_TABLE} dm WITH (NOLOCK) ON dm.ten = h.dau_moi
     LEFT JOIN ${LOP_TABLE} l WITH (NOLOCK) ON l.id = h.lop_id
-    WHERE h.ma_ho_so = @ma`);
+    -- mã cũ (QR in trước khi đổi định dạng); mã TS thiếu gạch -> thêm gạch
+    WHERE h.ma_ho_so = @ma OR h.ma_ho_so_cu = @ma OR (@ma LIKE 'TS[0-9]%' AND h.ma_ho_so = STUFF(@ma, 3, 0, '-'))`);
   const hv = r.recordset[0];
   if (!hv) throw httpError(404, `Không tìm thấy hồ sơ mã ${maHs}`);
   let canh_bao = null;
@@ -496,7 +500,7 @@ async function khaiGiang(id, nguoi = null) {
       UPDATE ${LOP_TABLE} SET khai_giang_at = GETDATE(), nguoi_khai_giang = @nguoi,
         trang_thai = '${TT_LOP.VAO_KHOA}', vao_khoa_at = ISNULL(vao_khoa_at, GETDATE()), nguoi_vao_khoa = ISNULL(nguoi_vao_khoa, @nguoi)
       WHERE id = @id;
-      UPDATE ${TABLE} SET da_vao_khoa = 1 OUTPUT INSERTED.id WHERE lop_id = @id;`);
+      UPDATE ${TABLE} SET da_vao_khoa = 1, khai_giang_at = GETDATE() OUTPUT INSERTED.id WHERE lop_id = @id;`);
     for (const { id: hvId } of r.recordset) await log(hvId, "khai_giang", `Khai giảng lớp ${lop.hang} - ${lop.khoa}`, nguoi);
   });
   return rowKhaiGiang(await layLop(pool, lop.id));
