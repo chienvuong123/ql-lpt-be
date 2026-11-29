@@ -243,9 +243,6 @@ function buildSegments(mau, hs, cfg = {}) {
       ["Đề nghị cho tôi", [{ t: "Đề nghị cho tôi được học lái xe hạng: " }, { t: hs.hang || "", b: true }]],
       // ngày tháng năm gọn 1 dòng (dòng chấm dài bị xuống hàng trong cột chữ ký)
       ["Hải Phòng", [{ t: "Hải Phòng, ngày ...... tháng ...... năm 20......" }]],
-      // bỏ quốc hiệu, tiêu ngữ -> "ĐƠN ĐỀ NGHỊ HỌC LÁI XE" + "Kính gửi" lên đầu trang
-      ["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", () => ""],
-      ["Độc lập - Tự do - Hạnh phúc", () => ""],
     ];
   }
   return [
