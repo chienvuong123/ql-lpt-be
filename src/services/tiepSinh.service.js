@@ -458,7 +458,10 @@ const SELECT_COLUMNS = `
   CONVERT(varchar(19), nop_kt_at, 120) AS nop_kt_at,
   CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet,
   CONVERT(varchar(19), khai_giang_at, 120) AS khai_giang_at,
-  chiet_khau, chiet_khau_phong, chiet_khau_nguoi, CONVERT(varchar(19), chiet_khau_at, 120) AS chiet_khau_at`;
+  chiet_khau, chiet_khau_phong, chiet_khau_nguoi, CONVERT(varchar(19), chiet_khau_at, 120) AS chiet_khau_at,
+  -- hồ sơ khác cùng số CCCD (cảnh báo trùng)
+  (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = ${TABLE}.cccd AND x.id <> ${TABLE}.id AND ${TABLE}.cccd <> '') AS so_trung_cccd,
+  (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = ${TABLE}.cccd AND x.id <> ${TABLE}.id AND ${TABLE}.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
 async function addLog(pool, hoSoId, hanhDong, noiDung, nguoi) {
   await pool
@@ -1462,7 +1465,7 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
   const pool = await connectSQL();
   const cfg = await getCauHinh();
   const from = tuNgay ? toIsoDate(tuNgay) : null;
-  const result = { tong_dong: rows.length, them_moi: 0, bo_sung: 0, bo_qua_cu: 0, bo_qua_trung: 0, bo_qua_da_xoa: 0, loi: [] };
+  const result = { tong_dong: rows.length, them_moi: 0, bo_sung: 0, bo_qua_cu: 0, bo_qua_trung: 0, bo_qua_da_xoa: 0, trung_cccd: 0, loi: [] };
 
   for (const row of rows) {
     // Chỉ lấy hồ sơ khai từ ngày được chọn trở đi (sheet chứa cả dữ liệu cũ)
@@ -1477,9 +1480,21 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
       if (!data.khoa_hoc) data.khoa_hoc = "Đào tạo lái xe mô tô";
       if (!data.dia_diem_hoc && cfg.dia_diem_hoc_mac_dinh) data.dia_diem_hoc = cfg.dia_diem_hoc_mac_dinh;
 
-      const existing = await findOpenByCccd(pool, data.cccd);
+      // Cùng 1 lượt khai (đã nhập trước đó) = cùng mã phiếu trên sheet; hoặc hồ sơ cùng CCCD được tạo SAU lúc HV khai
+      // (NV đã tiếp nhận chính lượt đăng ký này) -> chỉ điền các trường còn trống, không tạo mới
+      let existing = null;
+      if (nguon_ref) {
+        const r = await pool.request().input("ref", mssql.NVarChar(100), nguon_ref)
+          .query(`SELECT TOP 1 id, trang_thai FROM ${TABLE} WHERE nguon = 'google_sheet' AND nguon_ref = @ref ORDER BY id DESC`);
+        existing = r.recordset[0] || null;
+      }
+      if (!existing && data.cccd) {
+        const r = await pool.request().input("cccd", mssql.VarChar(20), data.cccd).input("tgk", mssql.VarChar(19), thoi_gian_khai || null)
+          .query(`SELECT TOP 1 id, trang_thai FROM ${TABLE}
+                  WHERE cccd = @cccd AND (@tgk IS NULL OR created_at >= CONVERT(datetime, @tgk, 120)) ORDER BY id DESC`);
+        existing = r.recordset[0] || null;
+      }
       if (existing) {
-        // Đã có (đồng bộ trước đó hoặc NV đã nhập) -> chỉ điền các trường còn trống
         if (existing.trang_thai === TRANG_THAI.DA_IN) {
           result.bo_qua_trung++;
           continue;
@@ -1508,16 +1523,8 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
           continue;
         }
       }
-      if (!data.cccd && nguon_ref) {
-        const dup = await pool
-          .request()
-          .input("ref", mssql.NVarChar(100), nguon_ref)
-          .query(`SELECT TOP 1 id FROM ${TABLE} WHERE nguon = 'google_sheet' AND nguon_ref = @ref`);
-        if (dup.recordset[0]) {
-          result.bo_qua_trung++;
-          continue;
-        }
-      }
+      // Lượt đăng ký mới nhưng CCCD đã có hồ sơ khác (vd học lại / học thêm hạng) -> vẫn nhập, gắn cảnh báo trùng
+      const trung = await findOpenByCccd(pool, data.cccd);
       const id = await insertHoSo(pool, data, {
         nguon: "google_sheet",
         nguonRef: nguon_ref,
@@ -1526,6 +1533,11 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
       });
       await addLog(pool, id, "tao_moi", "Đồng bộ từ Google Sheet (HV tự khai)", nguoi);
       result.them_moi++;
+      if (trung) {
+        const cu = await getById(trung.id);
+        await addLog(pool, id, "trung_cccd", `Trùng CCCD ${data.cccd} với hồ sơ ${cu?.ma_ho_so || trung.id} — vẫn nhập, cần kiểm tra`, nguoi);
+        result.trung_cccd++;
+      }
     } catch (err) {
       result.loi.push(`${row.ho_ten}: ${err.message}`);
     }
