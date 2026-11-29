@@ -2,8 +2,8 @@
 const path = require("path");
 const sharp = require("sharp");
 
-// 2 worker chạy song song (mỗi ảnh OCR nhiều kiểu xử lý -> nhanh gấp đôi)
-const SO_WORKER = 2;
+// Số worker OCR chạy song song (mỗi worker ~150–250MB RAM). Đổi bằng biến môi trường OCR_WORKERS.
+const SO_WORKER = Math.max(1, Number(process.env.OCR_WORKERS) || 10);
 let _poolPromise = null;
 function getWorkers() {
   if (!_poolPromise) {

@@ -208,7 +208,8 @@ function buildSegments(mau, hs, cfg = {}) {
       ]],
       ["Địa chỉ thường trú", [{ t: "Địa chỉ thường trú: " }, { t: dots(hs.dia_chi, 60), b: !!hs.dia_chi }]],
       ["Điện thoại liên hệ", [{ t: "Điện thoại liên hệ: " }, { t: dots(hs.dien_thoai, 40), b: !!hs.dien_thoai }]],
-      ...(tien
+      // Hợp đồng hạng A: để trống số tiền (bằng số + bằng chữ) cho học viên/kế toán tự ghi
+      ...(tien && mau !== "hop_dong_a"
         ? [["Số tiền", [{ t: "Số tiền: " }, { t: fmtTien(tien), b: true }, { t: " (Bằng chữ: " }, { t: docSoTien(tien), b: true, i: true }, { t: ")" }]]]
         : []),
     ];
@@ -240,7 +241,11 @@ function buildSegments(mau, hs, cfg = {}) {
           ]
         : []),
       ["Đề nghị cho tôi", [{ t: "Đề nghị cho tôi được học lái xe hạng: " }, { t: hs.hang || "", b: true }]],
-      ["Hải Phòng", [{ t: "  " }, ...ngayLam]],
+      // ngày tháng năm gọn 1 dòng (dòng chấm dài bị xuống hàng trong cột chữ ký)
+      ["Hải Phòng", [{ t: "Hải Phòng, ngày ...... tháng ...... năm 20......" }]],
+      // bỏ quốc hiệu, tiêu ngữ -> "ĐƠN ĐỀ NGHỊ HỌC LÁI XE" + "Kính gửi" lên đầu trang
+      ["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", () => ""],
+      ["Độc lập - Tự do - Hạnh phúc", () => ""],
     ];
   }
   return [
@@ -255,19 +260,9 @@ const QRCode = require("qrcode");
 const QR_RID = "rIdQrMaHoSo";
 const QR_EMU = 828000; // 2,3 cm
 
-/** Ảnh PNG: mã QR chứa mã hồ sơ + dòng mã hồ sơ in bên dưới */
+/** Ảnh PNG: chỉ mã QR chứa mã hồ sơ (không in chữ mã bên dưới) */
 async function taoAnhQr(maHoSo) {
-  const sharp = require("sharp");
-  const W = 300;
-  const qr = await QRCode.toBuffer(String(maHoSo), { margin: 1, width: W, errorCorrectionLevel: "M" });
-  const chu = Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${W}">` +
-      `<rect width="100%" height="100%" fill="#fff"/>` +
-      `<text x="50%" y="${W - 14}" font-family="Arial" font-size="34" font-weight="bold" text-anchor="middle">${maHoSo}</text></svg>`,
-  );
-  // ảnh vuông: QR thu nhỏ phía trên, mã hồ sơ phía dưới
-  const qrNho = await sharp(qr).resize(W - 52, W - 52).toBuffer();
-  return sharp(chu).composite([{ input: qrNho, top: 2, left: 26 }]).png().toBuffer();
+  return QRCode.toBuffer(String(maHoSo), { margin: 1, width: 300, errorCorrectionLevel: "M" });
 }
 
 /** Chèn ảnh QR nổi ở góc phải trên của trang (đoạn văn đầu tiên) */
@@ -312,6 +307,56 @@ async function chenQrMaHoSo(zip, xml, maHoSo) {
   return xml.slice(0, iChen) + anh + xml.slice(iChen);
 }
 
+/**
+ * Đơn tự học: ghi họ tên học viên dưới "(Ký ghi rõ họ và tên)".
+ * Dòng ký căn giữa + dãy khoảng trắng đứng trước đẩy sang phải -> dòng tên dùng cùng số khoảng trắng để thẳng cột.
+ * Thay các đoạn trống ngay sau dòng ký bằng: 2 dòng trống (chỗ ký) + dòng tên.
+ */
+function themTenDuoiChuKy(xml, hoTen) {
+  if (!hoTen) return xml;
+  const iKy = xml.indexOf("(Ký ghi ");
+  if (iKy < 0) return xml;
+  const pDau = xml.lastIndexOf("<w:p ", iKy);
+  const iHet = xml.indexOf("</w:p>", iKy) + 6;
+  const pKy = xml.slice(pDau, iHet);
+  // run khoảng trắng đẩy chữ ký sang phải: lấy số khoảng trắng + định dạng (cỡ chữ) của chính run đó
+  const runs = pKy.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || [];
+  const runTrang = runs.find((r) => /<w:t xml:space="preserve"> +<\/w:t>/.test(r)) || "";
+  const dem = (runTrang.match(/<w:t xml:space="preserve">( +)<\/w:t>/) || ["", ""])[1].length;
+  const rPr = ((runTrang.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [""])[0]).replace(/<w:i\/>|<w:iCs\/>/g, "");
+  const rPrDam = rPr ? rPr.replace("</w:rPr>", "<w:b/><w:bCs/></w:rPr>") : "<w:rPr><w:b/><w:bCs/></w:rPr>";
+  const trong = '<w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p>';
+  const dongTen =
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>` +
+    (dem ? `<w:r>${rPr}<w:t xml:space="preserve">${" ".repeat(dem)}</w:t></w:r>` : "") +
+    `<w:r>${rPrDam}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
+  // các đoạn trống liền sau dòng ký (tối đa 3) -> thay bằng chỗ ký + tên
+  const sau = xml.slice(iHet);
+  const m = /^(?:<w:p\b[^>]*>(?:<w:pPr>[\s\S]*?<\/w:pPr>)?<\/w:p>){1,3}/.exec(sau);
+  const boQua = m ? m[0].length : 0;
+  return xml.slice(0, iHet) + trong + trong + dongTen + sau.slice(boQua);
+}
+
+/**
+ * Hợp đồng: ghi họ tên học viên dưới "(ký và ghi rõ họ tên)" của BÊN B (ô bảng chữ ký bên phải).
+ * Chèn vài dòng trống (chỗ ký) + dòng tên in đậm, cùng định dạng đoạn với dòng ký.
+ */
+function themTenBenB(xml, hoTen) {
+  if (!hoTen) return xml;
+  const iKy = xml.lastIndexOf("(ký và ghi rõ họ tên)");
+  if (iKy < 0) return xml;
+  const pDau = xml.lastIndexOf("<w:p ", iKy);
+  const iHet = xml.indexOf("</w:p>", iKy) + 6;
+  const pKy = xml.slice(pDau, iHet);
+  const pPr = (pKy.match(/<w:pPr>[\s\S]*?<\/w:pPr>/) || [""])[0];
+  const run = (pKy.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || []).find((r) => r.includes("ghi rõ họ tên")) || "";
+  const rPr = ((run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [""])[0]).replace(/<w:i\/>|<w:iCs\/>/g, "");
+  const rPrDam = rPr ? rPr.replace("</w:rPr>", "<w:b/><w:bCs/></w:rPr>") : "<w:rPr><w:b/><w:bCs/></w:rPr>";
+  const trong = `<w:p>${pPr}</w:p>`;
+  const dongTen = `<w:p>${pPr}<w:r>${rPrDam}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
+  return xml.slice(0, iHet) + trong.repeat(4) + dongTen + xml.slice(iHet);
+}
+
 async function taoMauDon(mauReq, hs, cauHinh = {}) {
   const mau = resolveMau(mauReq, hs.hang);
   const cfg = mau && MAU_DON[mau];
@@ -327,6 +372,8 @@ async function taoMauDon(mauReq, hs, cauHinh = {}) {
     xml = replaceParagraph(xml, prefix, segs, all);
   }
   xml = oVuongUnicode(xml);
+  if (mau === "tu_hoc_a") xml = themTenDuoiChuKy(xml, hs.ho_ten);
+  if (mau === "hop_dong_a") xml = themTenBenB(xml, hs.ho_ten);
   if (mau === "don_de_nghi") xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
   zip.file("word/document.xml", xml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });

@@ -83,8 +83,11 @@ const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, M
 const DU_DIEU_KIEN = `h.nop_kt_at IS NOT NULL AND h.nop_kt_so_tien IS NOT NULL AND t.da_thu > 0
   AND t.da_thu >= h.nop_kt_so_tien AND h.bo_hoc_at IS NULL`;
 
+// Hạng đào tạo của học viên: hạng A chia 2 loại — A (xe côn tay) và A.02 (xe tay ga, theo loại hình đăng ký)
+const HANG_HV = "(CASE WHEN h.loai_hinh LIKE N'%A.02%' THEN 'A.02' ELSE h.hang END)";
+
 const HV_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, CONVERT(varchar(10), h.ngay_sinh, 23) AS ngay_sinh, h.cccd, h.dien_thoai,
-  h.dia_chi, h.hang, h.dau_moi, h.dia_diem_hoc AS co_so, h.nguoi_tiep_nhan, h.lop_id,
+  h.dia_chi, ${HANG_HV} AS hang, h.dau_moi, h.dia_diem_hoc AS co_so, h.nguoi_tiep_nhan, h.lop_id,
   CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS ngay_du_dk,
   CONVERT(varchar(19), h.nop_kt_at, 120) AS ngay_nop,
   CONVERT(varchar(19), h.xep_lop_at, 120) AS xep_lop_at`;
@@ -207,7 +210,7 @@ async function duDieuKien(query = {}) {
     req.input("q", mssql.NVarChar(255), `%${chuoi(query.search)}%`);
     where.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.ma_ho_so_cu LIKE @q OR h.dien_thoai LIKE @q)");
   }
-  for (const [k, col] of [["co_so", "h.dia_diem_hoc"], ["hang", "h.hang"], ["dau_moi", "h.dau_moi"]]) {
+  for (const [k, col] of [["co_so", "h.dia_diem_hoc"], ["hang", HANG_HV], ["dau_moi", "h.dau_moi"]]) {
     if (chuoi(query[k])) {
       req.input(k, mssql.NVarChar(255), chuoi(query[k]));
       where.push(`${col} = @${k}`);
@@ -225,7 +228,7 @@ async function duDieuKien(query = {}) {
 
     -- Bộ lọc + số liệu nhanh (toàn bộ học viên đủ điều kiện, không theo bộ lọc)
     SELECT DISTINCT h.dia_diem_hoc AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.dia_diem_hoc IS NOT NULL;
-    SELECT DISTINCT h.hang AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.hang IS NOT NULL;
+    SELECT DISTINCT ${HANG_HV} AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.hang IS NOT NULL;
     SELECT DISTINCT h.dau_moi AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.dau_moi IS NOT NULL;
     SELECT COUNT(*) AS tong,
         SUM(CASE WHEN h.lop_id IS NULL THEN 1 ELSE 0 END) AS chua_xep,
@@ -265,7 +268,7 @@ async function themVaoLop(id, ids = [], nguoi = null) {
 
   const req = pool.request();
   list.forEach((v, i) => req.input(`i${i}`, mssql.Int, v));
-  const r = await req.query(`SELECT h.id, h.ma_ho_so, h.ho_ten, h.hang, h.lop_id, h.bo_hoc_at, h.nop_kt_so_tien, t.da_thu,
+  const r = await req.query(`SELECT h.id, h.ma_ho_so, h.ho_ten, ${HANG_HV} AS hang, h.lop_id, h.bo_hoc_at, h.nop_kt_so_tien, t.da_thu,
       CASE WHEN ${DU_DIEU_KIEN} THEN 1 ELSE 0 END AS du_dk
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE h.id IN (${list.map((_, i) => `@i${i}`).join(",")})`);
   const loi = [];
