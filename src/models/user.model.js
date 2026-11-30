@@ -1,5 +1,6 @@
 const connectSQL = require("../configs/sql");
 const bcrypt = require("bcryptjs");
+const { ensureRole } = require("./role.model");
 
 async function getAll() {
   const pool = await connectSQL();
@@ -80,6 +81,7 @@ async function create(userData) {
   const pool = await connectSQL();
   const hashedPassword = await bcrypt.hash(password, 10);
   const permissionsStr = Array.isArray(permissions) ? JSON.stringify(permissions) : null;
+  await ensureRole(role_id);
 
   const result = await pool
     .request()
@@ -119,6 +121,7 @@ async function update(id, userData) {
     request.input("ho_ten", ho_ten);
   }
   if (role_id !== undefined) {
+    await ensureRole(role_id);
     query += ", role_id = @role_id";
     request.input("role_id", role_id);
   }
