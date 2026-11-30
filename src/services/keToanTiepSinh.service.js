@@ -79,7 +79,10 @@ const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.
   CONVERT(varchar(19), h.duyet_at, 120) AS duyet_at,
   CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at,
   CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS lan_thu_cuoi,
-  h.chiet_khau, h.chiet_khau_phong, h.chiet_khau_nguoi, CONVERT(varchar(19), h.chiet_khau_at, 120) AS chiet_khau_at`;
+  h.chiet_khau, h.chiet_khau_phong, h.chiet_khau_nguoi, CONVERT(varchar(19), h.chiet_khau_at, 120) AS chiet_khau_at,
+  h.nguoi_duyet,
+  (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '') AS so_trung_cccd,
+  (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
 const withTrangThai = (r) => ({ ...r, trang_thai_thu: trangThaiThu(r), con_lai: r.phai_thu === null ? null : Math.max(0, r.phai_thu - r.da_thu) });
 
@@ -127,24 +130,29 @@ async function danhSach(query = {}) {
     req.input("q", mssql.NVarChar(255), `%${String(query.search).trim()}%`);
     base.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.ma_ho_so_cu LIKE @q OR h.dien_thoai LIKE @q)");
   }
-  const where = [...base];
-  if (TRANG_THAI_SQL[query.tab]) where.push(TRANG_THAI_SQL[query.tab]);
-  // Lọc theo kỳ: chỉ áp cho "Đã thu" — có phiếu thu trong khoảng ngày
+  // Lọc theo kỳ: Đã thu = có phiếu thu trong kỳ; Chưa thu = hồ sơ gửi/duyệt trong kỳ; DS học viên = gộp cả hai
   let daThuKy = TRANG_THAI_SQL.da_thu;
+  let congNoKy = TRANG_THAI_SQL.cong_no;
   let kyApply = "";
   if (query.tu || query.den) {
     const ky = docKy(query);
     req.input("ktu", mssql.VarChar(10), ky.tu).input("kden", mssql.VarChar(10), ky.den);
     kyApply = `OUTER APPLY (SELECT COUNT(*) AS so_phieu_ky FROM ${PHIEU_TABLE} pk WITH (NOLOCK) WHERE pk.ho_so_id = h.id
       AND pk.created_at >= CONVERT(date, @ktu, 23) AND pk.created_at < DATEADD(day, 1, CONVERT(date, @kden, 23))) k`;
+    const ngayHs = `(COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= CONVERT(date, @ktu, 23)
+      AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < DATEADD(day, 1, CONVERT(date, @kden, 23)))`;
     daThuKy = "k.so_phieu_ky > 0";
-    if (query.tab === "da_thu") where.push(daThuKy);
+    congNoKy = `(${TRANG_THAI_SQL.cong_no} AND ${ngayHs})`;
+    base.push(`(${ngayHs} OR k.so_phieu_ky > 0)`);
   }
+  const where = [...base];
+  if (query.tab === "da_thu") where.push(daThuKy);
+  else if (query.tab === "cong_no") where.push(congNoKy);
   req.input("offset", mssql.Int, (page - 1) * limit).input("limit", mssql.Int, limit);
   const r = await req.query(`
     SELECT
       COUNT(*) AS danh_sach,
-      SUM(CASE WHEN ${TRANG_THAI_SQL.cong_no} THEN 1 ELSE 0 END) AS cong_no,
+      SUM(CASE WHEN ${congNoKy} THEN 1 ELSE 0 END) AS cong_no,
       SUM(CASE WHEN ${daThuKy} THEN 1 ELSE 0 END) AS da_thu
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} ${kyApply} WHERE ${base.join(" AND ")};
 
