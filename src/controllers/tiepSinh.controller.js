@@ -106,7 +106,7 @@ module.exports = {
   mauDon: async (req, res, next) => {
     try {
       const [hs, cfg] = await Promise.all([service.getDetail(req.params.id), service.getCauHinh()]);
-      const { buffer, fileName } = await mauDon.taoMauDon(req.params.mau, hs, cfg);
+      const { buffer, fileName } = await mauDon.taoMauDon(req.params.mau, hs, cfg, { ngay: req.query.ngay });
       res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
       res.setHeader(
         "Content-Disposition",

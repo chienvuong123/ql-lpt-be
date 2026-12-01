@@ -619,11 +619,15 @@ async function thongKe(query = {}) {
         (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE CAST(xoa_at AS DATE) = days.ngay) AS da_xoa
       FROM days OPTION (MAXRECURSION 100);
 
-      -- 2: tỷ lệ theo trạng thái trong khoảng
-      SELECT trang_thai, COUNT(*) AS so_luong
+      -- 2: tỷ lệ xử lý hồ sơ khai trong kỳ (cùng kỳ với các thẻ), theo trạng thái HIỂN THỊ:
+      --    đã duyệt gồm cả đã in; duyệt có điều kiện (can_bo_sung_sau) tính là cần bổ sung
+      SELECT
+        SUM(CASE WHEN trang_thai IN ('da_duyet','da_in') AND ISNULL(can_bo_sung_sau, 0) = 0 THEN 1 ELSE 0 END) AS da_duyet,
+        SUM(CASE WHEN trang_thai = 'can_bo_sung' OR (trang_thai IN ('da_duyet','da_in') AND can_bo_sung_sau = 1) THEN 1 ELSE 0 END) AS can_bo_sung,
+        SUM(CASE WHEN trang_thai = 'cho_duyet' THEN 1 ELSE 0 END) AS cho_duyet,
+        SUM(CASE WHEN trang_thai NOT IN ('da_duyet','da_in','can_bo_sung','cho_duyet') THEN 1 ELSE 0 END) AS khac
       FROM ${TABLE} WITH (NOLOCK)
-      WHERE thoi_gian_khai >= @from AND thoi_gian_khai < @d1
-      GROUP BY trang_thai;
+      WHERE thoi_gian_khai >= @k0 AND thoi_gian_khai < @d1;
 
       -- 3: hàng đợi chờ duyệt (theo thời gian nộp)
       SELECT TOP 10 id, ma_ho_so, so_thu_tu, ho_ten, gioi_tinh, hang, nguon,
@@ -635,8 +639,7 @@ async function thongKe(query = {}) {
     `);
 
   const the = r.recordsets[0][0] || {};
-  const tyLe = {};
-  for (const row of r.recordsets[2]) tyLe[row.trang_thai] = row.so_luong;
+  const tyLe = r.recordsets[2][0] || {};
   return {
     ngay,
     ky,
@@ -646,7 +649,7 @@ async function thongKe(query = {}) {
       cho_duyet: tyLe.cho_duyet || 0,
       can_bo_sung: tyLe.can_bo_sung || 0,
       da_duyet: tyLe.da_duyet || 0,
-      da_in: tyLe.da_in || 0,
+      khac: tyLe.khac || 0,
     },
     hang_doi: r.recordsets[3],
   };
@@ -1187,6 +1190,8 @@ function rowNopKt(hs, cfg) {
     dau_moi: hs.dau_moi,
     hang: hs.hang,
     loai_hinh: hs.loai_hinh,
+    kham_suc_khoe: hs.kham_suc_khoe,
+    gplx_hang: hs.gplx_hang,
     ngay_dong_tien: hs.duyet_at,
     nguoi_duyet: hs.nguoi_duyet,
     so_tien: soTienThu,
@@ -1398,10 +1403,17 @@ function findCol(header, tests) {
   return header.findIndex((c) => tests.some((t) => (typeof t === "string" ? c.includes(t) : t.test(c))));
 }
 
+/** "Hạng B" / "b2" / "Hạng C1." -> "B" / "B2" / "C1"; "Không", "Chưa có"... -> undefined */
+function docHangGplx(v) {
+  const h = String(v || "").normalize("NFC").replace(/hạng|gplx/gi, "").replace(/[\s.]/g, "").toUpperCase();
+  return /^[A-F][A-Z0-9]{0,3}$/.test(h) ? h : undefined;
+}
+
 function parseSheetRows(rawData) {
   if (!rawData?.length) return [];
   const headerIndex = Parser.findHeaderRow(rawData);
-  const header = (rawData[headerIndex] || []).map((v) => String(v || "").trim().toLowerCase());
+  // NFC: Google Sheet có thể trả chữ tiếng Việt dạng tổ hợp (NFD) -> so khớp tiêu đề bị trượt
+  const header = (rawData[headerIndex] || []).map((v) => String(v || "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase());
   const idx = {
     thoiGian: findCol(header, ["dấu thời gian", "timestamp", "thời gian"]),
     maPhieu: findCol(header, ["mã phiếu"]),
@@ -1415,13 +1427,18 @@ function parseSheetRows(rawData) {
     email: findCol(header, ["email"]),
     diaChi: findCol(header, [/^địa chỉ$/, "thường trú", /^địa chỉ(?!.*email)/]),
     noiO: findCol(header, ["nơi ở", "chỗ ở", "tạm trú"]),
-    dauMoi: findCol(header, ["đầu mối", "người tuyển sinh", "người giới thiệu"]),
+    // vd cột "Tên giáo viên giới thiệu/hướng dẫn"
+    dauMoi: findCol(header, ["đầu mối", "người tuyển sinh", "giới thiệu", "giáo viên hướng dẫn"]),
     hang: findCol(header, ["loại hình học", "hạng xe", "hạng"]),
     khamSucKhoe: findCol(header, ["khám sức kho"]),
     ghiChu: findCol(header, [/^ghi chú$/]),
     tongThu: findCol(header, ["tổng thu", "phải thu", "số tiền"]),
     diaDiem: findCol(header, ["địa điểm", "cơ sở"]),
+    // GPLX ô tô đã có: "Hạng GPLX" | "Đã có GPLX số" | "Cấp ngày" (cột cấp ngày nằm sau cột số GPLX, khác "Ngày cấp" CCCD)
+    gplxHang: findCol(header, ["hạng gplx", "hạng giấy phép"]),
+    gplxSo: findCol(header, ["gplx số", "số gplx", "giấy phép lái xe số"]),
   };
+  idx.gplxNgayCap = idx.gplxSo === -1 ? -1 : header.findIndex((c, i) => i > idx.gplxSo && /cấp ngày|ngày cấp/.test(c));
   if (idx.hoTen === -1) return [];
 
   const cell = (row, i) => (i === -1 || row[i] === undefined || row[i] === null ? "" : String(row[i]).trim());
@@ -1455,6 +1472,9 @@ function parseSheetRows(rawData) {
         tong_thu: tongThu || undefined,
         ghi_chu: ghiChu || undefined,
         dia_diem_hoc: cell(row, idx.diaDiem) || undefined,
+        gplx_hang: docHangGplx(cell(row, idx.gplxHang)),
+        gplx_so: cell(row, idx.gplxSo).replace(/\s+/g, "").slice(0, 20) || undefined,
+        gplx_ngay_cap: idx.gplxNgayCap === -1 || !cell(row, idx.gplxNgayCap) ? undefined : toIsoDate(Parser.parseStringDate(row[idx.gplxNgayCap])) || undefined,
       };
     })
     .filter(Boolean);
@@ -1495,14 +1515,25 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
         existing = r.recordset[0] || null;
       }
       if (existing) {
+        let suaDauMoi = false;
+        // Lần nhập trước không đọc được cột đầu mối -> hồ sơ đang mang đầu mối mặc định "TT": sửa theo tên HV đã khai
+        if (data.dau_moi && data.dau_moi !== DAU_MOI_MAC_DINH) {
+          const sua = await pool.request().input("id", mssql.Int, existing.id).input("dm", mssql.NVarChar(255), data.dau_moi)
+            .query(`UPDATE ${TABLE} SET dau_moi = @dm, updated_at = GETDATE()
+                    WHERE id = @id AND (dau_moi IS NULL OR LTRIM(RTRIM(dau_moi)) IN ('', N'${DAU_MOI_MAC_DINH}'))`);
+          if (sua.rowsAffected[0]) {
+            await ghiNhoDauMoi(pool, data.dau_moi);
+            suaDauMoi = true;
+          }
+        }
         if (existing.trang_thai === TRANG_THAI.DA_IN) {
-          result.bo_qua_trung++;
+          result[suaDauMoi ? "bo_sung" : "bo_qua_trung"]++;
           continue;
         }
         const before = await getById(existing.id);
         await updateFields(pool, existing.id, data, { onlyEmpty: true });
         const after = await getById(existing.id);
-        if (before.thieu_truong.length !== after.thieu_truong.length) result.bo_sung++;
+        if (suaDauMoi || before.thieu_truong.length !== after.thieu_truong.length) result.bo_sung++;
         else result.bo_qua_trung++;
         continue;
       }

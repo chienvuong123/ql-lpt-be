@@ -167,14 +167,21 @@ function oVuongUnicode(xml) {
   });
 }
 
-function buildSegments(mau, hs, cfg = {}) {
+/** Ngày làm đơn: "YYYY-MM-DD" do người in chọn; không có thì lấy ngày học viên khai hồ sơ */
+function docNgayLamDon(ngay, hs) {
+  const m = String(ngay || hs.thoi_gian_khai || hs.created_at || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? { d: m[3], m: m[2], y: m[1] } : null;
+}
+
+function buildSegments(mau, hs, cfg = {}, ngayIn) {
   const ten = String(hs.ho_ten || "").toUpperCase();
   const ngaySinh = fmtDate(hs.ngay_sinh);
   const ngayCap = fmtDate(hs.ngay_cap_cccd);
   const noiCap = hs.noi_cap || "Cục Cảnh sát QLHC về TTXH";
   const dots = (s, n = 30) => s || ".".repeat(n);
-  // để trống ngày làm đơn — học viên tự ghi khi ký
-  const ngayLam = [{ t: "Hải Phòng, ngày ........ tháng ........ năm .............." }];
+  // ngày làm đơn: mặc định ngày khai hồ sơ, in lại có thể chọn ngày khác
+  const nl = docNgayLamDon(ngayIn, hs);
+  const ngayLam = [{ t: nl ? `Hải Phòng, ngày ${nl.d} tháng ${nl.m} năm ${nl.y}` : "Hải Phòng, ngày ........ tháng ........ năm .............." }];
 
   if (mau.startsWith("phieu_xac_nhan")) {
     const tuKham = /tự khám/i.test(hs.kham_suc_khoe || "");
@@ -193,6 +200,7 @@ function buildSegments(mau, hs, cfg = {}) {
     // phiếu hạng A: "Xác nhận đăng ký học: o Xe côn tay (A)  o Xe tay ga (A.02)"
     const lh = String(hs.loai_hinh || "");
     if (/côn tay|tay ga/i.test(lh)) segs.push(["Xác nhận đăng ký học", tichO(/côn tay/i.test(lh) ? 0 : 1)]);
+    if (nl) segs.push(["Hải Phòng, ngày", ngayLam]);
     return segs.map((s) => [...s, true]); // 2 liên giống nhau
   }
 
@@ -242,7 +250,7 @@ function buildSegments(mau, hs, cfg = {}) {
         : []),
       ["Đề nghị cho tôi", [{ t: "Đề nghị cho tôi được học lái xe hạng: " }, { t: hs.hang || "", b: true }]],
       // ngày tháng năm gọn 1 dòng (dòng chấm dài bị xuống hàng trong cột chữ ký)
-      ["Hải Phòng", [{ t: "Hải Phòng, ngày ...... tháng ...... năm 20......" }]],
+      ["Hải Phòng", nl ? ngayLam : [{ t: "Hải Phòng, ngày ...... tháng ...... năm 20......" }]],
     ];
   }
   return [
@@ -349,12 +357,26 @@ function themTenBenB(xml, hoTen) {
   const run = (pKy.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || []).find((r) => r.includes("ghi rõ họ tên")) || "";
   const rPr = ((run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [""])[0]).replace(/<w:i\/>|<w:iCs\/>/g, "");
   const rPrDam = rPr ? rPr.replace("</w:rPr>", "<w:b/><w:bCs/></w:rPr>") : "<w:rPr><w:b/><w:bCs/></w:rPr>";
+  // mẫu A1 đẩy chữ sang phải bằng run khoảng trắng đầu dòng -> tên cũng lùi y như vậy cho thẳng hàng
+  const runTrang = (pKy.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || []).find((r) => /<w:t xml:space="preserve"> +<\/w:t>/.test(r)) || "";
+  const dem = (runTrang.match(/<w:t xml:space="preserve">( +)<\/w:t>/) || ["", ""])[1].length;
   const trong = `<w:p>${pPr}</w:p>`;
-  const dongTen = `<w:p>${pPr}<w:r>${rPrDam}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
-  return xml.slice(0, iHet) + trong.repeat(4) + dongTen + xml.slice(iHet);
+  const dongTen = `<w:p>${pPr}${dem ? `<w:r>${rPr}<w:t xml:space="preserve">${" ".repeat(dem)}</w:t></w:r>` : ""}` +
+    `<w:r>${rPrDam}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
+  // mẫu A1: bỏ các đoạn trống / chỉ có khoảng trắng liền sau (tối đa 5) để không đẩy thêm trang
+  let sau = xml.slice(iHet);
+  if (dem) {
+    const re = /^<w:p(?:\s[^>]*)?>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>/;
+    for (let k = 0; k < 5; k++) {
+      const m = re.exec(sau);
+      if (!m || textOf(m[0]).trim() || /<w:drawing|<w:pict|<w:tbl|<w:sectPr|<w:br w:type="page"/.test(m[0])) break;
+      sau = sau.slice(m[0].length);
+    }
+  }
+  return xml.slice(0, iHet) + trong.repeat(4) + dongTen + sau;
 }
 
-async function taoMauDon(mauReq, hs, cauHinh = {}) {
+async function taoMauDon(mauReq, hs, cauHinh = {}, { ngay } = {}) {
   const mau = resolveMau(mauReq, hs.hang);
   const cfg = mau && MAU_DON[mau];
   if (!cfg) {
@@ -365,12 +387,12 @@ async function taoMauDon(mauReq, hs, cauHinh = {}) {
   const buf = fs.readFileSync(path.join(TEMPLATE_DIR, cfg.file));
   const zip = await JSZip.loadAsync(buf);
   let xml = await zip.file("word/document.xml").async("string");
-  for (const [prefix, segs, all] of buildSegments(mau, hs, cauHinh)) {
+  for (const [prefix, segs, all] of buildSegments(mau, hs, cauHinh, ngay)) {
     xml = replaceParagraph(xml, prefix, segs, all);
   }
   xml = oVuongUnicode(xml);
-  if (mau === "tu_hoc_a") xml = themTenDuoiChuKy(xml, hs.ho_ten);
-  if (mau === "hop_dong_a") xml = themTenBenB(xml, hs.ho_ten);
+  if (mau.startsWith("tu_hoc")) xml = themTenDuoiChuKy(xml, hs.ho_ten);
+  if (mau.startsWith("hop_dong")) xml = themTenBenB(xml, hs.ho_ten);
   if (mau === "don_de_nghi") xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
   zip.file("word/document.xml", xml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
