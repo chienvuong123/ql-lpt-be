@@ -9,6 +9,7 @@
  */
 
 const mssql = require("mssql");
+const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
@@ -320,7 +321,8 @@ async function chiTiet(id) {
   const hs = await layHoSoKt(id, pool.request());
   const [anh, phieu, chuyen] = await Promise.all([
     pool.request().input("id", mssql.Int, Number(id))
-      .query(`SELECT anh_chan_dung, trang_thai, CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at FROM ${TABLE} WHERE id = @id`),
+      .query(`SELECT anh_chan_dung, trang_thai, CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
+        khoa_hoc, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham FROM ${TABLE} WHERE id = @id`),
     danhSachPhieu(id, pool),
     // Chuyển học phí / phí khám giữa các học viên (nghiệp vụ bên tiếp sinh)
     pool.request().input("id", mssql.Int, Number(id)).query(`
@@ -335,9 +337,13 @@ async function chiTiet(id) {
   const [hsDu] = await boSungPhaiThu(pool, [hs]);
   return {
     ...withTrangThai(hsDu),
-    anh_chan_dung: a.anh_chan_dung || null,
+    anh_chan_dung: await docAnh(a.anh_chan_dung),
     trang_thai: a.trang_thai,
     bo_hoc_at: a.bo_hoc_at,
+    khoa_hoc: a.khoa_hoc,
+    gplx_so: a.gplx_so,
+    gplx_ngay_cap: a.gplx_ngay_cap,
+    ngay_kham: a.ngay_kham,
     phieu_thu: phieu,
     chuyen_tien: chuyen.recordset,
   };

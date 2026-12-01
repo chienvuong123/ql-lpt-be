@@ -16,6 +16,7 @@ const connectSQL = require("../configs/sql");
 const googleSheetService = require("./googleSheet.service");
 const Parser = require("../utils/googleSheetA1ExcelParser");
 const { normalizeCccd } = require("../utils/cccd.util");
+const { luuAnh, docAnh } = require("../helpers/anhTiepSinh.helper");
 
 const TABLE = "ho_so_tiep_sinh";
 const LOG_TABLE = "ho_so_tiep_sinh_log";
@@ -402,7 +403,8 @@ function canhBao(row) {
     if (now.getMonth() + 1 < m || (now.getMonth() + 1 === m && now.getDate() < d)) tuoi -= 1;
     if (y && tuoi < 18) out.push(`Chưa đủ 18 tuổi (${tuoi} tuổi)`);
   }
-  if (row.dien_thoai) {
+  // "0" = HV không để lại SĐT -> không cảnh báo
+  if (row.dien_thoai && !/^0+$/.test(String(row.dien_thoai).trim())) {
     let so = String(row.dien_thoai).replace(/[^\d]/g, "");
     if (so.startsWith("84") && so.length === 11) so = `0${so.slice(2)}`;
     if (so.length !== 10 || !so.startsWith("0")) out.push(`SĐT ${row.dien_thoai} không đúng (cần 10 số)`);
@@ -489,7 +491,9 @@ async function getById(id, { withAnh = false } = {}) {
     .request()
     .input("id", mssql.Int, Number(id))
     .query(`SELECT ${SELECT_COLUMNS}${withAnh ? ", anh_chan_dung" : ""} FROM ${TABLE} WHERE id = @id`);
-  return withThieuTruong(r.recordset[0] || null);
+  const row = r.recordset[0] || null;
+  if (row && withAnh) row.anh_chan_dung = await docAnh(row.anh_chan_dung);
+  return withThieuTruong(row);
 }
 
 async function getDetail(id) {
@@ -813,10 +817,18 @@ async function capNhatAnh(id, anh, nguoi = null) {
   const current = await getById(id);
   chanKhoaKeToan(current);
   if (!current) throw httpError(404, "Không tìm thấy hồ sơ");
+  let giaTri = null;
+  if (anh) {
+    try {
+      giaTri = await luuAnh(current, anh);
+    } catch (e) {
+      throw httpError(500, `Không lưu được ảnh ra ổ đĩa: ${e.message}`);
+    }
+  }
   await pool
     .request()
     .input("id", mssql.Int, Number(id))
-    .input("anh", mssql.VarChar(mssql.MAX), anh || null)
+    .input("anh", mssql.VarChar(mssql.MAX), giaTri)
     .query(`UPDATE ${TABLE} SET anh_chan_dung = @anh, updated_at = GETDATE() WHERE id = @id`);
   await addLog(pool, id, "chup_anh", anh ? "Cập nhật ảnh chân dung" : "Xoá ảnh chân dung", nguoi);
   await kiemTraDaBoSung(pool, id, nguoi);
