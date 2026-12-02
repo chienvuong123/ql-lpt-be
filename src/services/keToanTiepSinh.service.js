@@ -473,8 +473,7 @@ async function danhSachDot() {
       SUM(${CHO_DUYET_DOT}) AS cho_duyet,
       SUM(1 - ${CHO_DUYET_DOT}) AS da_duyet,
       -- bỏ học đã duyệt: đợt vẫn giữ số tiền cũ lúc gửi
-      ISNULL(SUM(CASE WHEN h.nop_kt_dot = d.id
-        THEN CAST(CASE WHEN h.kt_bo_hoc_at IS NOT NULL THEN ISNULL(h.bo_hoc_so_tien_cu, 0) ELSE h.nop_kt_so_tien END AS BIGINT) ELSE 0 END), 0) AS tong_tien
+      ISNULL(SUM(CASE WHEN h.nop_kt_dot = d.id AND h.trang_thai <> 'bo_hoc' THEN CAST(h.nop_kt_so_tien AS BIGINT) ELSE 0 END), 0) AS tong_tien
     FROM ${NOP_KT_TABLE} d WITH (NOLOCK)
     LEFT JOIN ${TABLE} h WITH (NOLOCK) ON h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id
     GROUP BY d.id, d.ma_dot, d.nguoi, d.ghi_chu, d.created_at
@@ -494,9 +493,8 @@ function rowDot(hs, cfg, phieu, dotId) {
     ...base,
     dia_chi: hs.dia_chi,
     // báo bỏ học ở đợt này nhưng tiền đã gửi đợt trước -> không cộng tiền vào đợt này
-    so_tien: baoBoHoc && hs.nop_kt_dot !== dotId ? 0
-      : hs.kt_bo_hoc_at ? hs.bo_hoc_so_tien_cu ?? 0 // bỏ học đã duyệt: giữ số tiền cũ lúc gửi
-      : hs.kt_duyet_at ? hs.nop_kt_so_tien : base.so_tien,
+    // bỏ học -> 0 (số cũ: bo_hoc_so_tien_cu)
+    so_tien: base.bo_hoc ? 0 : hs.kt_duyet_at ? hs.nop_kt_so_tien : base.so_tien,
     bao_bo_hoc: baoBoHoc,
     da_gui_truoc: baoBoHoc && hs.nop_kt_dot !== dotId,
     xong: xongTrongDot(hs, dotId),
@@ -644,7 +642,7 @@ async function duyetBoHoc(id, body = {}, nguoi) {
     if (loi.length) throw httpError(400, `Không duyệt được: ${loi.slice(0, 5).join("; ")}${loi.length > 5 ? "…" : ""}`);
     for (const hid of ids) {
       const hs = byId.get(hid);
-      const cu = hs.nop_kt_so_tien ?? rowNopKt(hs, cfg).so_tien ?? 0;
+      const cu = rowNopKt(hs, cfg).bo_hoc_so_tien_cu ?? 0;
       await new mssql.Request(tx).input("id", mssql.Int, hid).input("cu", mssql.Int, cu)
         .input("ng", mssql.NVarChar(255), nguoi || null).input("gc", mssql.NVarChar(500), ghiChu)
         .query(`UPDATE ${TABLE} SET bo_hoc_so_tien_cu = @cu, nop_kt_so_tien = 0, kt_bo_hoc_at = GETDATE(),

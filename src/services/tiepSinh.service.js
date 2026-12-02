@@ -1226,8 +1226,10 @@ async function boHoc(id, body = {}, nguoi = null) {
       .input("id", mssql.Int, a.id)
       .input("ld", mssql.NVarChar(500), lyDo.slice(0, 500))
       .input("vk", mssql.Bit, daVaoKhoa ? 1 : 0)
+      .input("cu", mssql.Int, rowNopKt(a, await getCauHinh()).so_tien)
       .query(`UPDATE ${TABLE}
               SET trang_thai = '${TRANG_THAI.BO_HOC}', bo_hoc_at = GETDATE(), ly_do_bo_hoc = @ld,
+                  bo_hoc_so_tien_cu = COALESCE(bo_hoc_so_tien_cu, @cu),
                   da_vao_khoa = @vk, updated_at = GETDATE()
               WHERE id = @id`);
     await log(a.id, "bo_hoc", `Bỏ học: ${lyDo}. ${xuLy}`, nguoi);
@@ -1250,9 +1252,9 @@ function rowNopKt(hs, cfg) {
   const giaGoc = soTien(cfg[GIA_KEY[hs.loai_hinh]]);
   const chietKhau = Number(hs.chiet_khau) || 0;
   const boHoc = hs.trang_thai === TRANG_THAI.BO_HOC;
-  // Kế toán đã duyệt bỏ học -> học phí về 0
-  const soTienThu = boHoc && hs.kt_bo_hoc_at ? 0
-    : t.tong === null ? null : Math.max(0, t.tong - (Number(hs.tien_duoc_chuyen) || 0) - chietKhau);
+  const tinh = t.tong === null ? null : Math.max(0, t.tong - (Number(hs.tien_duoc_chuyen) || 0) - chietKhau);
+  // Bỏ học -> phải thu về 0 (báo cáo không cộng); số tiền cũ lưu ở bo_hoc_so_tien_cu
+  const soTienThu = boHoc ? 0 : tinh;
   return {
     id: hs.id,
     ma_ho_so: hs.ma_ho_so,
@@ -1279,7 +1281,7 @@ function rowNopKt(hs, cfg) {
     bo_hoc: boHoc,
     ly_do_bo_hoc: boHoc ? hs.ly_do_bo_hoc || "" : null,
     kt_bo_hoc_at: hs.kt_bo_hoc_at || null,
-    bo_hoc_so_tien_cu: hs.bo_hoc_so_tien_cu ?? null,
+    bo_hoc_so_tien_cu: boHoc ? hs.bo_hoc_so_tien_cu ?? tinh : null,
     // hợp lệ: đã duyệt, hồ sơ đầy đủ (không duyệt có điều kiện) và đã có số tiền; bỏ học -> chỉ báo kế toán
     hop_le: boHoc || (daDuyet && !hs.can_bo_sung_sau && soTienThu !== null),
     ly_do: boHoc ? null : !daDuyet
@@ -1291,7 +1293,7 @@ function rowNopKt(hs, cfg) {
 /** Dòng gửi kế toán: HV bỏ học đã gửi KT đợt trước -> chỉ báo bỏ học, tiền đã nằm ở đợt trước (không cộng lại) */
 function rowGuiKt(hs, cfg) {
   const x = rowNopKt(hs, cfg);
-  return x.bo_hoc && hs.da_gui_kt ? { ...x, so_tien: 0, da_gui_truoc: true } : x;
+  return x.bo_hoc && hs.da_gui_kt ? { ...x, da_gui_truoc: true } : x;
 }
 
 // Có thể gửi kế toán: chưa gửi, chưa bỏ học
@@ -1384,7 +1386,8 @@ async function nopKeToan(body = {}, nguoi) {
           .input("id", mssql.Int, x.id)
           .input("dot", mssql.Int, d.id)
           .input("tien", mssql.Int, x.so_tien)
-          .query(`UPDATE ${TABLE} SET bo_hoc_dot = @dot,
+          .input("cu", mssql.Int, x.bo_hoc_so_tien_cu)
+          .query(`UPDATE ${TABLE} SET bo_hoc_dot = @dot, bo_hoc_so_tien_cu = COALESCE(bo_hoc_so_tien_cu, @cu),
                     nop_kt_dot = COALESCE(nop_kt_dot, @dot),
                     nop_kt_so_tien = CASE WHEN nop_kt_at IS NULL THEN @tien ELSE nop_kt_so_tien END,
                     nop_kt_at = COALESCE(nop_kt_at, GETDATE()), updated_at = GETDATE()
