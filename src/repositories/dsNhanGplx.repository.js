@@ -31,6 +31,9 @@ const createTableIfNotExists = async () => {
         END
       END
 
+      IF COL_LENGTH('ds_nhan_gplx', 'dia_chi_sua_tay') IS NULL
+        ALTER TABLE ds_nhan_gplx ADD dia_chi_sua_tay BIT NOT NULL DEFAULT 0;
+
       IF NOT EXISTS (
         SELECT * FROM sys.columns 
         WHERE object_id = OBJECT_ID('ds_nhan_gplx') AND name = 'ho_ten_clean'
@@ -119,7 +122,7 @@ const searchDsNhanGplxSql = async (filters = {}, rawPage, rawLimit) => {
                 g.ngay_thi,
                 g.created_at,
                 g.updated_at,
-                COALESCE(NULLIF(gs.dia_chi, ''), g.dia_chi) AS dia_chi,
+                CASE WHEN g.dia_chi_sua_tay = 1 THEN g.dia_chi ELSE COALESCE(NULLIF(gs.dia_chi, ''), g.dia_chi) END AS dia_chi,
                 gs.nguoi_tuyen_sinh AS dau_moi
             FROM ds_nhan_gplx g WITH (NOLOCK)
             OUTER APPLY (
@@ -273,7 +276,43 @@ const getDistinctDatesSql = async () => {
     return result.recordset.map(row => row.ngay_thi);
 };
 
+// Sửa thông tin 1 bản ghi (địa chỉ sửa tay sẽ ưu tiên hơn địa chỉ lấy từ Google Sheet)
+const editRecord = async (id, record) => {
+    await createTableIfNotExists();
+    const pool = await connectSQL();
+    const req = pool.request();
+    req.input('id', mssql.Int, id)
+        .input('ho_ten', mssql.NVarChar, record.ho_ten)
+        .input('ngay_sinh', mssql.NVarChar, record.ngay_sinh || null)
+        .input('so_gplx', mssql.NVarChar, record.so_gplx || null)
+        .input('dia_chi', mssql.NVarChar, record.dia_chi || null)
+        .input('ghi_chu', mssql.NVarChar, record.ghi_chu || null)
+        .input('ngay_thi', mssql.NVarChar, record.ngay_thi || null)
+        .input('da_nhan', mssql.Bit, record.da_nhan ? 1 : 0);
+    const r = await req.query(`
+        UPDATE ds_nhan_gplx
+        SET ho_ten = @ho_ten, ngay_sinh = @ngay_sinh, so_gplx = @so_gplx, dia_chi = @dia_chi,
+            dia_chi_sua_tay = 1, ghi_chu = @ghi_chu, ngay_thi = @ngay_thi, da_nhan = @da_nhan, updated_at = GETDATE()
+        WHERE id = @id
+    `);
+    return r.rowsAffected[0] || 0;
+};
+
+const deleteRecords = async (ids) => {
+    await createTableIfNotExists();
+    const pool = await connectSQL();
+    const req = pool.request();
+    const placeholders = ids.map((id, index) => {
+        req.input(`id_${index}`, mssql.Int, id);
+        return `@id_${index}`;
+    }).join(', ');
+    const r = await req.query(`DELETE FROM ds_nhan_gplx WHERE id IN (${placeholders})`);
+    return r.rowsAffected[0] || 0;
+};
+
 module.exports = {
+    editRecord,
+    deleteRecords,
     createTableIfNotExists,
     searchDsNhanGplxSql,
     findExistingRecord,

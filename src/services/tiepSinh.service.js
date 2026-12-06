@@ -542,7 +542,17 @@ async function getDetail(id) {
             FROM ${LOG_TABLE} l LEFT JOIN ${TABLE} d ON d.id = l.doi_tac_id
             WHERE l.ho_so_id = @id ORDER BY l.id DESC`);
   const vaoKhoa = await timKhoaDaVao(pool, row.cccd);
-  return { ...row, lich_su: logs.recordset, khoa_da_vao: vaoKhoa };
+  // Hồ sơ khác cùng CCCD (đăng ký trùng) -> để FE cảnh báo, cho đi tới bản kia / xoá bản này
+  const trung = row.so_trung_cccd > 0
+    ? (await pool.request().input("id", mssql.Int, row.id).input("cccd", mssql.VarChar(20), row.cccd).query(`
+        SELECT TOP 10 id, ma_ho_so, ho_ten, trang_thai, hang, loai_hinh, khoa_hoc,
+          CONVERT(varchar(19), COALESCE(thoi_gian_khai, created_at), 120) AS thoi_gian_khai,
+          CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at,
+          CAST(CASE WHEN id < @id THEN 1 ELSE 0 END AS BIT) AS la_ban_cu
+        FROM ${TABLE} WITH (NOLOCK) WHERE cccd = @cccd AND id <> @id
+        ORDER BY CASE WHEN id < @id THEN 0 ELSE 1 END, id DESC`)).recordset
+    : [];
+  return { ...row, lich_su: logs.recordset, khoa_da_vao: vaoKhoa, ho_so_trung: trung };
 }
 
 async function list(query = {}) {

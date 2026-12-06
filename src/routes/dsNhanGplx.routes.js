@@ -10,5 +10,8 @@ router.get("/export", controller.exportExcel);
 router.post("/import", uploadSingle, controller.importExcel);
 router.put("/:id", controller.updateSingleStatus);
 router.post("/bulk-update", controller.bulkUpdateStatus);
+router.post("/bulk-delete", controller.deleteRecords);
+router.patch("/:id", controller.editRecord);
+router.delete("/:id", controller.deleteRecords);
 
 module.exports = router;

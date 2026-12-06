@@ -88,6 +88,7 @@ const HANG_HV = "(CASE WHEN h.loai_hinh LIKE N'%A.02%' THEN 'A.02' ELSE h.hang E
 
 const HV_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, CONVERT(varchar(10), h.ngay_sinh, 23) AS ngay_sinh, h.cccd, h.dien_thoai,
   h.dia_chi, ${HANG_HV} AS hang, h.dau_moi, h.dia_diem_hoc AS co_so, h.nguoi_tiep_nhan, h.lop_id,
+  h.loai_hinh, h.khoa_hoc, h.kt_nguoi_duyet, CONVERT(varchar(19), h.thoi_gian_khai, 120) AS thoi_gian_khai,
   CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS ngay_du_dk,
   CONVERT(varchar(19), h.nop_kt_at, 120) AS ngay_nop,
   CONVERT(varchar(19), h.xep_lop_at, 120) AS xep_lop_at`;
@@ -218,12 +219,14 @@ async function duDieuKien(query = {}) {
   }
   req.input("offset", mssql.Int, (page - 1) * limit).input("limit", mssql.Int, limit);
   const w = where.join(" AND ");
+  // Sắp xếp hồ sơ cũ -> mới (theo thời gian khai / mã hồ sơ); mặc định: đóng đủ học phí gần nhất lên đầu
+  const cuDenMoi = ["1", "true"].includes(String(query.cu_den_moi));
   const r = await req.query(`
     SELECT COUNT(*) AS total FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${w};
 
     SELECT ${HV_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     WHERE ${w}
-    ORDER BY t.lan_thu_cuoi DESC, h.id DESC
+    ORDER BY ${cuDenMoi ? "COALESCE(h.thoi_gian_khai, h.created_at) ASC, h.id ASC" : "t.lan_thu_cuoi DESC, h.id DESC"}
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
 
     -- Bộ lọc + số liệu nhanh (toàn bộ học viên đủ điều kiện, không theo bộ lọc)

@@ -67,6 +67,25 @@ const bulkUpdateStatus = async (req, res, next) => {
     }
 };
 
+const editRecord = async (req, res, next) => {
+    try {
+        await service.editRecord(req.params.id, req.body);
+        return responseHelper.success(res, null, "Cập nhật thông tin thành công!");
+    } catch (error) {
+        next(error);
+    }
+};
+
+const deleteRecords = async (req, res, next) => {
+    try {
+        const ids = req.params.id ? [req.params.id] : req.body?.ids;
+        const deleted = await service.deleteRecords(ids);
+        return responseHelper.success(res, { deleted }, `Đã xoá ${deleted} bản ghi!`);
+    } catch (error) {
+        next(error);
+    }
+};
+
 const listDistinctDates = async (req, res, next) => {
     const message = "Lấy danh sách ngày thi thành công!";
     try {
@@ -222,4 +241,6 @@ module.exports = {
     bulkUpdateStatus,
     listDistinctDates,
     exportExcel,
+    editRecord,
+    deleteRecords,
 };
