@@ -50,6 +50,11 @@ function ensureTables() {
       -- Thời gian khám sức khoẻ (có giờ) — nhập lúc quét QR xếp lớp
       IF COL_LENGTH('${TABLE}', 'thoi_gian_kham') IS NULL ALTER TABLE ${TABLE} ADD thoi_gian_kham DATETIME NULL;
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'dien_thoai') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD dien_thoai VARCHAR(20) NULL;
+      -- Quản lý đầu mối: mã ĐMxxx, NV phụ trách, ghi chú, hạn thu dự kiến
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'ma') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD ma NVARCHAR(20) NULL;
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'nv_phu_trach') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD nv_phu_trach NVARCHAR(255) NULL;
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'ghi_chu') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD ghi_chu NVARCHAR(500) NULL;
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'han_thu') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD han_thu DATE NULL;
       -- Khai giảng: thông tin lớp + công việc chuẩn bị
       IF COL_LENGTH('${LOP_TABLE}', 'nguoi_phu_trach') IS NULL ALTER TABLE ${LOP_TABLE} ADD nguoi_phu_trach NVARCHAR(255) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'phong_hoc') IS NULL ALTER TABLE ${LOP_TABLE} ADD phong_hoc NVARCHAR(255) NULL;
@@ -80,8 +85,9 @@ function ensureTables() {
 const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, MAX(p.created_at) AS lan_thu_cuoi
   FROM ${PHIEU_TABLE} p WITH (NOLOCK) WHERE p.ho_so_id = h.id) t`;
 // Đủ điều kiện xếp lớp: kế toán đã thu đủ, chưa bỏ học
-const DU_DIEU_KIEN = `h.nop_kt_at IS NOT NULL AND h.nop_kt_so_tien IS NOT NULL AND t.da_thu > 0
-  AND t.da_thu >= h.nop_kt_so_tien AND h.bo_hoc_at IS NULL`;
+// hoặc được nhập thẳng từ "Nhập DS hàng loạt" ở màn Vào khóa (nhap_vao_khoa = 1)
+const DU_DIEU_KIEN = `h.bo_hoc_at IS NULL AND (h.nhap_vao_khoa = 1 OR (h.nop_kt_at IS NOT NULL AND h.nop_kt_so_tien IS NOT NULL
+  AND t.da_thu > 0 AND t.da_thu >= h.nop_kt_so_tien))`;
 
 // Hạng đào tạo của học viên: hạng A chia 2 loại — A (xe côn tay) và A.02 (xe tay ga, theo loại hình đăng ký)
 const HANG_HV = "(CASE WHEN h.loai_hinh LIKE N'%A.02%' THEN 'A.02' ELSE h.hang END)";
@@ -91,7 +97,8 @@ const HV_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, CONVERT(varchar(10), h.ngay_sinh
   h.loai_hinh, h.khoa_hoc, h.kt_nguoi_duyet, CONVERT(varchar(19), h.thoi_gian_khai, 120) AS thoi_gian_khai,
   CONVERT(varchar(19), t.lan_thu_cuoi, 120) AS ngay_du_dk,
   CONVERT(varchar(19), h.nop_kt_at, 120) AS ngay_nop,
-  CONVERT(varchar(19), h.xep_lop_at, 120) AS xep_lop_at`;
+  CONVERT(varchar(19), h.xep_lop_at, 120) AS xep_lop_at, CAST(ISNULL(h.nhap_vao_khoa, 0) AS bit) AS nhap_vao_khoa,
+  CASE WHEN h.nop_kt_so_tien IS NOT NULL AND t.da_thu > 0 AND t.da_thu >= h.nop_kt_so_tien THEN 1 ELSE 0 END AS da_thu_du`;
 
 const LOP_COLUMNS = `l.id, l.hang, l.khoa, CONVERT(varchar(10), l.ngay_khai_giang, 23) AS ngay_khai_giang, l.co_so, l.suc_chua,
   l.ghi_chu, l.trang_thai, l.nguoi_tao, CONVERT(varchar(19), l.created_at, 120) AS created_at,
@@ -251,6 +258,23 @@ async function duDieuKien(query = {}) {
   };
 }
 
+/** Hồ sơ chưa trình kế toán (phai_thu = null): tính tạm số phải thu theo bảng giá hiện tại -> phai_thu_tam = true */
+async function phaiThuTam(pool, rows) {
+  const chuaChot = rows.filter((h) => h.phai_thu === null || h.phai_thu === undefined).map((h) => h.id);
+  if (!chuaChot.length) return rows;
+  const { NOP_KT_COLUMNS, rowNopKt, getCauHinh } = tiepSinh._internal;
+  const tien = new Map();
+  const cfg = await getCauHinh();
+  for (let i = 0; i < chuaChot.length; i += 1000) {
+    const lo = chuaChot.slice(i, i + 1000);
+    const q = pool.request();
+    lo.forEach((v, j) => q.input(`i${j}`, mssql.Int, v));
+    const x = await q.query(`SELECT ${NOP_KT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE id IN (${lo.map((_, j) => `@i${j}`).join(",")})`);
+    for (const hs of x.recordset) tien.set(hs.id, rowNopKt(hs, cfg).so_tien ?? null);
+  }
+  return rows.map((h) => (h.phai_thu === null || h.phai_thu === undefined ? { ...h, phai_thu: tien.get(h.id) ?? null, phai_thu_tam: true } : h));
+}
+
 async function chiTietLop(id) {
   await ensureTables();
   const pool = await connectSQL();
@@ -322,6 +346,163 @@ async function traCuu(ma) {
   else if (!hv.du_dk) canh_bao = hv.phai_thu === null || !hv.da_thu ? "Học viên chưa đóng học phí" : "Học viên chưa đóng đủ học phí";
   else if (hv.lop_id) canh_bao = `Học viên đã được xếp vào lớp ${hv.lop_hang} - ${hv.lop_khoa}`;
   return { ...hv, du_dk: !!hv.du_dk, canh_bao };
+}
+
+// ─── Quản lý đầu mối ─────────────────────────────
+const MAC_DINH_DM = "TT";
+const DM_INFO = `dm.ma, dm.ten, dm.dien_thoai, dm.nv_phu_trach, dm.ghi_chu, CONVERT(varchar(10), dm.han_thu, 23) AS han_thu, dm.so_lan`;
+// HV còn nợ học phí: chưa bỏ học và (chưa thu đồng nào, hoặc thu chưa đủ số đã chốt)
+const CHUA_THU_SQL = "h.bo_hoc_at IS NULL AND (t.da_thu = 0 OR (h.nop_kt_so_tien IS NOT NULL AND t.da_thu < h.nop_kt_so_tien))";
+
+/** Đầu mối có trong hồ sơ nhưng chưa có trong danh sách -> thêm vào; cấp mã ĐMxxx cho đầu mối chưa có mã */
+async function chuanHoaDauMoi(pool) {
+  await pool.request().query(`
+    INSERT INTO ${DAU_MOI_TABLE} (ten, so_lan)
+      SELECT DISTINCT h.dau_moi, 0 FROM ${TABLE} h WITH (NOLOCK)
+      WHERE h.dau_moi IS NOT NULL AND LTRIM(RTRIM(h.dau_moi)) <> ''
+        AND NOT EXISTS (SELECT 1 FROM ${DAU_MOI_TABLE} d WHERE d.ten = h.dau_moi);
+    UPDATE ${DAU_MOI_TABLE} SET ma = N'ĐM000' WHERE ten = N'${MAC_DINH_DM}' AND ma IS NULL;
+    IF EXISTS (SELECT 1 FROM ${DAU_MOI_TABLE} WHERE ma IS NULL)
+    BEGIN
+      DECLARE @max INT = (SELECT ISNULL(MAX(TRY_CAST(SUBSTRING(ma, 3, 10) AS INT)), 0) FROM ${DAU_MOI_TABLE} WHERE ma IS NOT NULL);
+      WITH x AS (SELECT ten, ROW_NUMBER() OVER (ORDER BY updated_at, ten) AS rn FROM ${DAU_MOI_TABLE} WHERE ma IS NULL)
+      UPDATE d SET ma = N'ĐM' + RIGHT('000' + CAST(@max + x.rn AS varchar(10)), CASE WHEN @max + x.rn > 999 THEN 4 ELSE 3 END)
+      FROM ${DAU_MOI_TABLE} d JOIN x ON x.ten = d.ten;
+    END`);
+}
+
+/** Danh sách đầu mối + số HV / số HV chưa thu (cột trái màn Quản lý đầu mối) */
+async function danhSachDauMoi() {
+  await ensureTables();
+  const pool = await connectSQL();
+  await chuanHoaDauMoi(pool);
+  const r = await pool.request().query(`
+    WITH hv AS (
+      SELECT h.dau_moi, COUNT(*) AS tong,
+        SUM(CASE WHEN ${CHUA_THU_SQL} THEN 1 ELSE 0 END) AS chua_thu,
+        SUM(CASE WHEN ${DU_DIEU_KIEN} AND h.lop_id IS NULL THEN 1 ELSE 0 END) AS cho_xep,
+        SUM(CASE WHEN h.lop_id IS NOT NULL THEN 1 ELSE 0 END) AS da_xep
+      FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE h.dau_moi IS NOT NULL GROUP BY h.dau_moi
+    )
+    SELECT ${DM_INFO}, ISNULL(hv.tong, 0) AS tong, ISNULL(hv.chua_thu, 0) AS chua_thu,
+      ISNULL(hv.cho_xep, 0) AS cho_xep, ISNULL(hv.da_xep, 0) AS da_xep
+    FROM ${DAU_MOI_TABLE} dm LEFT JOIN hv ON hv.dau_moi = dm.ten
+    ORDER BY CASE WHEN dm.ten = N'${MAC_DINH_DM}' THEN 1 ELSE 0 END, ISNULL(hv.tong, 0) DESC, dm.ma;
+
+    SELECT DISTINCT v FROM (
+      SELECT nv_phu_trach AS v FROM ${DAU_MOI_TABLE} UNION SELECT nguoi_tiep_nhan FROM ${TABLE} WITH (NOLOCK)
+    ) x WHERE v IS NOT NULL AND LTRIM(RTRIM(v)) <> '' ORDER BY v;`);
+  return { data: r.recordsets[0], goi_y_nv: r.recordsets[1].map((x) => x.v) };
+}
+
+const trangThaiThuDm = (h) => (h.bo_hoc_at ? "bo_hoc"
+  : h.da_thu > 0 && (h.phai_thu === null || h.da_thu >= h.phai_thu) ? "da_thu"
+    : h.da_thu > 0 ? "thu_thieu" : "chua_thu");
+const trangThaiDaoTao = (h) => (h.bo_hoc_at ? "bo_hoc"
+  : h.lop_id ? (h.khai_giang_at ? "dang_hoc" : h.lop_trang_thai === TT_LOP.VAO_KHOA ? "da_vao_khoa" : "da_xep_lop")
+    : h.du_dk ? "cho_xep_lop" : "dau_moi");
+
+/** Chi tiết 1 đầu mối: thông tin + học viên (thu phí, đào tạo) + lịch sử phiếu thu */
+async function chiTietDauMoi(ten) {
+  await ensureTables();
+  const tenDm = chuoi(ten);
+  if (!tenDm) throw httpError(400, "Thiếu tên đầu mối");
+  const pool = await connectSQL();
+  await chuanHoaDauMoi(pool);
+  const r = await pool.request().input("ten", mssql.NVarChar(255), tenDm).query(`
+    SELECT ${DM_INFO} FROM ${DAU_MOI_TABLE} dm WHERE dm.ten = @ten;
+
+    SELECT ${HV_COLUMNS}, h.bo_hoc_at, h.nop_kt_at, h.nop_kt_so_tien AS phai_thu, t.da_thu,
+      CONVERT(varchar(19), h.khai_giang_at, 120) AS khai_giang_at,
+      CASE WHEN ${DU_DIEU_KIEN} THEN 1 ELSE 0 END AS du_dk, l.hang AS lop_hang, l.khoa AS lop_khoa, l.trang_thai AS lop_trang_thai
+    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    LEFT JOIN ${LOP_TABLE} l WITH (NOLOCK) ON l.id = h.lop_id
+    WHERE h.dau_moi = @ten
+    ORDER BY COALESCE(h.thoi_gian_khai, h.created_at) DESC, h.id DESC;
+
+    SELECT TOP 500 p.id, p.so_phieu, p.so_tien, p.hinh_thuc, p.ghi_chu, p.nguoi_thu, CONVERT(varchar(19), p.created_at, 120) AS created_at,
+      h.id AS ho_so_id, h.ma_ho_so, h.ho_ten
+    FROM ${PHIEU_TABLE} p WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = p.ho_so_id
+    WHERE h.dau_moi = @ten ORDER BY p.created_at DESC, p.id DESC;`);
+  const dm = r.recordsets[0][0];
+  if (!dm) throw httpError(404, `Không tìm thấy đầu mối ${tenDm}`);
+
+  // HV chưa trình kế toán: chưa chốt số phải thu -> tính tạm theo bảng giá hiện tại
+  const rows = await phaiThuTam(pool, r.recordsets[1]);
+  const hocVien = rows.map((h) => {
+    const daThu = Number(h.da_thu || 0);
+    const conLai = h.bo_hoc_at || h.phai_thu === null ? 0 : Math.max(0, Number(h.phai_thu) - daThu);
+    return {
+      ...h, du_dk: !!h.du_dk, da_thu: daThu, con_lai: conLai,
+      lop: h.lop_id ? `${h.lop_hang} - ${h.lop_khoa}` : null,
+      trang_thai_thu: trangThaiThuDm({ ...h, da_thu: daThu }), trang_thai_dao_tao: trangThaiDaoTao(h),
+    };
+  });
+  const dem = (f) => hocVien.filter(f).length;
+  return {
+    dau_moi: dm,
+    thong_ke: {
+      tong: hocVien.length,
+      da_thu: dem((h) => h.trang_thai_thu === "da_thu"),
+      chua_thu: dem((h) => ["chua_thu", "thu_thieu"].includes(h.trang_thai_thu)),
+      bo_hoc: dem((h) => h.trang_thai_thu === "bo_hoc"),
+      tien_con_thu: hocVien.reduce((s, h) => s + h.con_lai, 0),
+      tien_da_thu: hocVien.reduce((s, h) => s + h.da_thu, 0),
+    },
+    hoc_vien: hocVien,
+    giao_dich: r.recordsets[2],
+  };
+}
+
+/** Thêm / sửa đầu mối: tên, SĐT, NV phụ trách, ghi chú, hạn thu (đổi tên -> cập nhật luôn hồ sơ đang dùng tên cũ) */
+async function luuDauMoi(body = {}) {
+  await ensureTables();
+  const ten = chuoi(String(body.ten || "").replace(/\s+/g, " "));
+  if (!ten) throw httpError(400, "Vui lòng nhập tên đầu mối");
+  const tenCu = chuoi(body.ten_cu);
+  if (tenCu === MAC_DINH_DM && ten !== tenCu) throw httpError(400, "Không đổi tên được đầu mối mặc định TT");
+  const han = chuoi(body.han_thu, 10);
+  if (han && !/^\d{4}-\d{2}-\d{2}$/.test(han)) throw httpError(400, "Hạn thu không hợp lệ");
+  const pool = await connectSQL();
+  if (!tenCu || tenCu !== ten) {
+    const trung = await pool.request().input("ten", mssql.NVarChar(255), ten).query(`SELECT 1 AS x FROM ${DAU_MOI_TABLE} WHERE ten = @ten`);
+    if (trung.recordset.length) throw httpError(400, `Đầu mối "${ten}" đã có`);
+  }
+  await trongGiaoDich(async (tx) => {
+    await new mssql.Request(tx).input("ten", mssql.NVarChar(255), ten).input("cu", mssql.NVarChar(255), tenCu)
+      .input("sdt", mssql.VarChar(20), chuoi(String(body.dien_thoai || "").replace(/[^\d+]/g, ""), 20))
+      .input("nv", mssql.NVarChar(255), chuoi(body.nv_phu_trach))
+      .input("gc", mssql.NVarChar(500), chuoi(body.ghi_chu, 500))
+      .input("han", mssql.VarChar(10), han)
+      .query(`
+        IF @cu IS NOT NULL AND @cu <> @ten
+        BEGIN
+          UPDATE ${DAU_MOI_TABLE} SET ten = @ten WHERE ten = @cu;
+          UPDATE ${TABLE} SET dau_moi = @ten WHERE dau_moi = @cu;
+        END
+        MERGE ${DAU_MOI_TABLE} t USING (SELECT ISNULL(@ten, '') AS ten) s ON t.ten = s.ten
+        WHEN MATCHED THEN UPDATE SET dien_thoai = @sdt, nv_phu_trach = @nv, ghi_chu = @gc, han_thu = CONVERT(date, @han, 23), updated_at = GETDATE()
+        WHEN NOT MATCHED THEN INSERT (ten, so_lan, dien_thoai, nv_phu_trach, ghi_chu, han_thu) VALUES (@ten, 0, @sdt, @nv, @gc, CONVERT(date, @han, 23));`);
+  });
+  return chiTietDauMoi(ten);
+}
+
+/** Đổi đầu mối cho nhiều học viên (để trống = về đầu mối mặc định TT, tức "xoá khỏi đầu mối") */
+async function doiDauMoi(body = {}, nguoi = null) {
+  await ensureTables();
+  const list = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number).filter(Boolean))];
+  if (!list.length) throw httpError(400, "Chưa chọn học viên");
+  const ten = chuoi(String(body.dau_moi || "").replace(/\s+/g, " ")) || MAC_DINH_DM;
+  await trongGiaoDich(async (tx, log) => {
+    const u = new mssql.Request(tx).input("ten", mssql.NVarChar(255), ten);
+    list.forEach((v, i) => u.input(`i${i}`, mssql.Int, v));
+    const r = await u.query(`
+      IF NOT EXISTS (SELECT 1 FROM ${DAU_MOI_TABLE} WHERE ten = @ten) INSERT INTO ${DAU_MOI_TABLE} (ten, so_lan) VALUES (@ten, 0);
+      UPDATE ${TABLE} SET dau_moi = @ten OUTPUT INSERTED.id, DELETED.dau_moi AS cu
+      WHERE id IN (${list.map((_, i) => `@i${i}`).join(",")}) AND ISNULL(dau_moi, '') <> @ten;`);
+    for (const x of r.recordset) await log(x.id, "doi_dau_moi", `Đổi đầu mối: ${x.cu || "—"} → ${ten}`, nguoi);
+  });
+  return { so_hv: list.length, dau_moi: ten };
 }
 
 /** Xác nhận sau khi quét QR: lưu thời gian khám sức khoẻ (nếu có) rồi đưa vào lớp */
@@ -513,5 +694,5 @@ async function khaiGiang(id, nguoi = null) {
 }
 
 module.exports = {
-  danhSachKhaiGiang, taoLopKhaiGiang, suaKhaiGiang, khaiGiang, danhSachLop, taoLop, suaLop, xoaLop, duDieuKien, chiTietLop, themVaoLop, traCuu, quetQr, boKhoiLop, vaoKhoa, LOG_TABLE,
-  _internal: { ensureTables, LOP_TABLE, TABLE, DA_THU_APPLY, HV_COLUMNS, layLop, rowKhaiGiang, chuoi, httpError, trongGiaoDich } };
+  danhSachKhaiGiang, taoLopKhaiGiang, suaKhaiGiang, khaiGiang, danhSachLop, taoLop, suaLop, xoaLop, duDieuKien, chiTietLop, themVaoLop, traCuu, danhSachDauMoi, chiTietDauMoi, luuDauMoi, doiDauMoi, quetQr, boKhoiLop, vaoKhoa, LOG_TABLE,
+  _internal: { ensureTables, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, DU_DIEU_KIEN, HV_COLUMNS, TT_LOP, layLop, canDuKien, phaiThuTam, rowKhaiGiang, chuoi, httpError, trongGiaoDich } };

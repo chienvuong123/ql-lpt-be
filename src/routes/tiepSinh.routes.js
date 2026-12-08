@@ -32,6 +32,10 @@ router.post("/ke-toan/dot/:id/duyet-bo-hoc", c.ktDuyetBoHoc);
 // Đào tạo — xếp lớp học viên (chỉ HV kế toán đã thu đủ tiền)
 router.get("/xep-lop/du-dieu-kien", c.xlDuDieuKien);
 router.get("/xep-lop/tra-cuu", c.xlTraCuu);
+router.get("/xep-lop/dau-moi", c.xlDauMoi);
+router.put("/xep-lop/dau-moi", c.xlLuuDauMoi);
+router.get("/xep-lop/dau-moi/chi-tiet", c.xlChiTietDauMoi);
+router.post("/xep-lop/dau-moi/doi", c.xlDoiDauMoi);
 router.get("/xep-lop/lop", c.xlLop);
 router.post("/xep-lop/lop", c.xlTaoLop);
 router.get("/xep-lop/lop/:id", c.xlChiTietLop);
@@ -41,6 +45,14 @@ router.post("/xep-lop/lop/:id/them", c.xlThem);
 router.post("/xep-lop/lop/:id/quet", c.xlQuet);
 router.post("/xep-lop/lop/:id/bo", c.xlBo);
 router.post("/xep-lop/lop/:id/vao-khoa", c.xlVaoKhoa);
+// Popup "Danh sách học viên trong lớp"
+router.get("/xep-lop/lop/:id/hoc-vien", c.lhvDanhSach);
+router.post("/xep-lop/lop/:id/dao-tao", c.lhvDaoTao);
+router.post("/xep-lop/lop/:id/chuyen-lop", c.lhvChuyenLop);
+router.post("/xep-lop/lop/:id/xuat-excel", c.lhvExcel);
+router.get("/xep-lop/hoc-vien/:id", c.lhvChiTiet);
+router.put("/xep-lop/hoc-vien/:id", c.lhvSua);
+router.get("/xep-lop/hoc-vien/:id/anh", c.lhvAnh);
 // Đào tạo — khai giảng khoá học
 router.get("/khai-giang/lop", c.kgLop);
 router.post("/khai-giang/lop", c.kgTaoLop);

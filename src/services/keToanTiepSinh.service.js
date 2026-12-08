@@ -61,7 +61,8 @@ const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, M
   FROM ${PHIEU_TABLE} p WITH (NOLOCK) WHERE p.ho_so_id = h.id) t`;
 // Phạm vi kế toán ("Danh sách"): học viên tiếp sinh đã duyệt / đã in / cần bổ sung (+ mọi hồ sơ đã trình KT)
 // + học viên bỏ học (đã từng được duyệt) — vẫn hiện, tô đỏ
-const PHAM_VI_SQL = `(h.nop_kt_at IS NOT NULL OR h.trang_thai IN ('da_duyet', 'da_in', 'can_bo_sung') OR (h.trang_thai = 'bo_hoc' AND h.duyet_at IS NOT NULL))`;
+// + HV nhập DS hàng loạt ở màn Vào khóa (vào học trước, thu học phí sau)
+const PHAM_VI_SQL = `(h.nop_kt_at IS NOT NULL OR h.nhap_vao_khoa = 1 OR h.trang_thai IN ('da_duyet', 'da_in', 'can_bo_sung') OR (h.trang_thai = 'bo_hoc' AND h.duyet_at IS NOT NULL))`;
 // Đã thu: tiếp sinh trình lên + kế toán duyệt thu, hoặc kế toán tự thu (đã có phiếu thu)
 const DA_THU_SQL = "(t.da_thu > 0 OR h.kt_duyet_at IS NOT NULL)";
 const TRANG_THAI_SQL = {

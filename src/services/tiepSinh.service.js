@@ -189,6 +189,8 @@ function ensureTables() {
       IF COL_LENGTH('${TABLE}', 'gplx_hang') IS NULL ALTER TABLE ${TABLE} ADD gplx_hang NVARCHAR(20) NULL;
       IF COL_LENGTH('${TABLE}', 'gplx_so') IS NULL ALTER TABLE ${TABLE} ADD gplx_so VARCHAR(20) NULL;
       IF COL_LENGTH('${TABLE}', 'gplx_ngay_cap') IS NULL ALTER TABLE ${TABLE} ADD gplx_ngay_cap DATE NULL;
+      -- Nhập DS hàng loạt từ màn Vào khóa: vào thẳng danh sách xếp lớp, không chờ kế toán thu phí
+      IF COL_LENGTH('${TABLE}', 'nhap_vao_khoa') IS NULL ALTER TABLE ${TABLE} ADD nhap_vao_khoa BIT NULL;
       IF COL_LENGTH('${LOG_TABLE}', 'so_tien') IS NULL ALTER TABLE ${LOG_TABLE} ADD so_tien INT NULL;
       IF COL_LENGTH('${LOG_TABLE}', 'doi_tac_id') IS NULL ALTER TABLE ${LOG_TABLE} ADD doi_tac_id INT NULL;
 
@@ -811,6 +813,7 @@ async function create(body = {}, nguoi = null) {
       await pool.request().input("id", mssql.Int, existing.id)
         .query(`UPDATE ${TABLE} SET da_doi_chieu_cccd = 1 WHERE id = @id`);
     }
+    if (body.vao_khoa) await danhDauVaoKhoa(pool, existing.id, nguoi);
     await addLog(pool, existing.id, "cap_nhat", "Quét CCCD - gộp vào hồ sơ đã có", nguoi);
     return { ...(await getById(existing.id, { withAnh: true })), da_ton_tai: true };
   }
@@ -820,8 +823,15 @@ async function create(body = {}, nguoi = null) {
     await pool.request().input("id", mssql.Int, id)
       .query(`UPDATE ${TABLE} SET da_doi_chieu_cccd = 1 WHERE id = @id`);
   }
-  await addLog(pool, id, "tao_moi", "NV tiếp sinh nhập hồ sơ", nguoi);
+  await addLog(pool, id, "tao_moi", body.vao_khoa ? "Nhập DS hàng loạt (Vào khóa)" : "NV tiếp sinh nhập hồ sơ", nguoi);
+  if (body.vao_khoa) await danhDauVaoKhoa(pool, id, nguoi);
   return getById(id, { withAnh: true });
+}
+
+/** Nhập DS hàng loạt ở màn Vào khóa: đưa thẳng vào danh sách xếp lớp (không chờ kế toán thu phí) */
+async function danhDauVaoKhoa(pool, id, nguoi) {
+  await pool.request().input("id", mssql.Int, id).query(`UPDATE ${TABLE} SET nhap_vao_khoa = 1 WHERE id = @id`);
+  await addLog(pool, id, "nhap_vao_khoa", "Đưa vào danh sách Vào khóa (nhập DS hàng loạt)", nguoi);
 }
 
 async function update(id, body = {}, nguoi = null) {

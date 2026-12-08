@@ -3,6 +3,7 @@ const mauDon = require("../services/tiepSinhMauDon.service");
 const ocr = require("../services/tiepSinhOcr.service");
 const keToan = require("../services/keToanTiepSinh.service");
 const xepLop = require("../services/xepLop.service");
+const lopHocVien = require("../services/lopHocVien.service");
 const tienDo = require("../services/tienDoLop.service");
 const responseHelper = require("../helpers/response.helper");
 
@@ -63,6 +64,35 @@ module.exports = {
   xlDuDieuKien: wrap((req) => xepLop.duDieuKien(req.query), "Lấy danh sách đủ điều kiện thành công"),
   xlThem: wrap((req) => xepLop.themVaoLop(req.params.id, req.body?.ids, nguoiThaoTac(req)), "Đã đưa học viên vào lớp"),
   xlTraCuu: wrap((req) => xepLop.traCuu(req.query.ma), "Đã tìm thấy hồ sơ"),
+  xlDauMoi: wrap(() => xepLop.danhSachDauMoi(), "Lấy danh sách đầu mối thành công"),
+  xlLuuDauMoi: wrap((req) => xepLop.luuDauMoi(req.body), "Đã lưu đầu mối"),
+  // Popup "Danh sách học viên trong lớp"
+  lhvDanhSach: wrap((req) => lopHocVien.hocVienLop(req.params.id), "Lấy học viên trong lớp thành công"),
+  lhvChiTiet: wrap((req) => lopHocVien.chiTietHocVien(req.params.id), "Lấy thông tin học viên thành công"),
+  lhvDaoTao: wrap((req) => lopHocVien.capNhatDaoTao(req.params.id, req.body?.ids, req.body?.trang_thai, nguoiThaoTac(req)), "Đã cập nhật đào tạo"),
+  lhvChuyenLop: wrap((req) => lopHocVien.chuyenLop(req.params.id, req.body?.ids, req.body?.lop_moi, nguoiThaoTac(req)), "Đã chuyển lớp"),
+  lhvSua: wrap((req) => lopHocVien.suaHocVien(req.params.id, req.body, nguoiThaoTac(req)), "Đã cập nhật học viên"),
+  lhvAnh: async (req, res, next) => {
+    try {
+      const buf = await lopHocVien.anhHocVien(req.params.id, req.query.w);
+      if (!buf) return res.status(404).end();
+      res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=86400" });
+      return res.send(buf);
+    } catch (err) {
+      return next(err);
+    }
+  },
+  lhvExcel: async (req, res, next) => {
+    try {
+      const f = await lopHocVien.xuatExcel(req.params.id, req.body || {});
+      res.set({ "Content-Type": f.type, "Content-Disposition": `attachment; filename="${f.filename}"`, "Access-Control-Expose-Headers": "Content-Disposition" });
+      return res.send(f.buffer);
+    } catch (err) {
+      return next(err);
+    }
+  },
+  xlChiTietDauMoi: wrap((req) => xepLop.chiTietDauMoi(req.query.ten), "Lấy chi tiết đầu mối thành công"),
+  xlDoiDauMoi: wrap((req) => xepLop.doiDauMoi(req.body, nguoiThaoTac(req)), "Đã đổi đầu mối"),
   xlQuet: wrap((req) => xepLop.quetQr(req.params.id, req.body?.ma, nguoiThaoTac(req), req.body), "Đã thêm học viên vào lớp"),
   xlBo: wrap((req) => xepLop.boKhoiLop(req.params.id, req.body?.ids, nguoiThaoTac(req)), "Đã bỏ học viên khỏi lớp"),
   xlVaoKhoa: wrap((req) => xepLop.vaoKhoa(req.params.id, nguoiThaoTac(req)), "Đã vào khoá"),
