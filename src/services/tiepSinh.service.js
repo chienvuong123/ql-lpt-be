@@ -244,6 +244,8 @@ function ensureTables() {
       IF COL_LENGTH('${TABLE}', 'ma_ho_so_cu') IS NULL ALTER TABLE ${TABLE} ADD ma_ho_so_cu VARCHAR(30) NULL;
       -- Mã đợt gửi: TS + yyMMddHHmmss (thời điểm gửi)
       IF COL_LENGTH('${NOP_KT_TABLE}', 'ma_dot') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD ma_dot VARCHAR(30) NULL;
+      -- Bên gửi đợt lên kế toán: tiep_sinh (mặc định, NULL) | dao_tao (nhập DS hàng loạt ở màn Vào khóa)
+      IF COL_LENGTH('${NOP_KT_TABLE}', 'nguon') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD nguon VARCHAR(20) NULL;
     `);
     // Đổi mã đợt kiểu cũ "TS-yyMMdd-NN" sang "TSyyMMddHHmmss"
     await pool.request().query(`
@@ -1363,10 +1365,14 @@ async function danhSachNopKeToan(query = {}) {
   };
 }
 
-/** Gửi các hồ sơ đã chọn lên kế toán -> tạo 1 đợt, trả về đợt + danh sách để in biên bản */
-async function nopKeToan(body = {}, nguoi) {
+/**
+ * Gửi các hồ sơ đã chọn lên kế toán -> tạo 1 đợt, trả về đợt + danh sách để in biên bản.
+ * opts.nguon = "dao_tao": Đào tạo gửi (nhập DS hàng loạt ở Vào khóa) — mã đợt "DT...", tự bỏ qua hồ sơ đã gửi / bỏ học.
+ */
+async function nopKeToan(body = {}, nguoi, opts = {}) {
   await ensureTables();
-  const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number).filter(Number.isInteger))];
+  const daoTao = opts.nguon === "dao_tao";
+  let ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number).filter(Number.isInteger))];
   if (!ids.length) throw httpError(400, "Chưa chọn học viên nào để gửi");
   const ghiChu = String(body.ghi_chu || "").trim().slice(0, 1000) || null;
   const pool = await connectSQL();
@@ -1374,6 +1380,14 @@ async function nopKeToan(body = {}, nguoi) {
 
   const r = await pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_at FROM ${TABLE} WHERE id IN (${ids.join(",")})`);
   const byId = new Map(r.recordset.map((x) => [x.id, x]));
+  let boQua = 0;
+  if (daoTao) {
+    // Hồ sơ gộp vào hồ sơ cũ có thể đã được Tiếp sinh gửi KT trước đó -> bỏ qua, không báo lỗi
+    const conLai = ids.filter((id) => { const hs = byId.get(id); return hs && !hs.nop_kt_at && NOP_KT_TRANG_THAI.includes(hs.trang_thai); });
+    boQua = ids.length - conLai.length;
+    ids = conLai;
+    if (!ids.length) return { dot: null, data: [], bo_qua: boQua };
+  }
   const loi = [];
   for (const id of ids) {
     const hs = byId.get(id);
@@ -1396,13 +1410,14 @@ async function nopKeToan(body = {}, nguoi) {
       .input("tien", mssql.BigInt, tongTien)
       .input("tu", mssql.VarChar(10), toIsoDate(body.tu_ngay))
       .input("den", mssql.VarChar(10), toIsoDate(body.den_ngay))
-      .query(`INSERT INTO ${NOP_KT_TABLE}(nguoi, ghi_chu, so_hv, tong_tien, tu_ngay, den_ngay)
+      .input("nguon", mssql.VarChar(20), daoTao ? "dao_tao" : "tiep_sinh")
+      .query(`INSERT INTO ${NOP_KT_TABLE}(nguoi, ghi_chu, so_hv, tong_tien, tu_ngay, den_ngay, nguon)
               OUTPUT INSERTED.id, CONVERT(varchar(19), INSERTED.created_at, 120) AS created_at
-              VALUES (@ng, @gc, @so, @tien, CONVERT(date, @tu, 23), CONVERT(date, @den, 23))`);
+              VALUES (@ng, @gc, @so, @tien, CONVERT(date, @tu, 23), CONVERT(date, @den, 23), @nguon)`);
     const d = ins.recordset[0];
-    const ma = await new mssql.Request(tx).input("id", mssql.Int, d.id).query(`
-      -- Mã đợt: TS + yyMMddHHmmss lúc gửi (trùng giây thì thêm -2, -3...)
-      DECLARE @ma VARCHAR(30) = (SELECT CONCAT('TS', FORMAT(created_at, 'yyMMddHHmmss')) FROM ${NOP_KT_TABLE} WHERE id = @id);
+    const ma = await new mssql.Request(tx).input("id", mssql.Int, d.id).input("tien_to", mssql.VarChar(2), daoTao ? "DT" : "TS").query(`
+      -- Mã đợt: TS (Tiếp sinh gửi) / DT (Đào tạo gửi) + yyMMddHHmmss lúc gửi (trùng giây thì thêm -2, -3...)
+      DECLARE @ma VARCHAR(30) = (SELECT CONCAT(@tien_to, FORMAT(created_at, 'yyMMddHHmmss')) FROM ${NOP_KT_TABLE} WHERE id = @id);
       DECLARE @trung INT = (SELECT COUNT(*) FROM ${NOP_KT_TABLE} WHERE id <> @id AND (ma_dot = @ma OR ma_dot LIKE @ma + '-%'));
       UPDATE ${NOP_KT_TABLE} SET ma_dot = CASE WHEN @trung > 0 THEN CONCAT(@ma, '-', @trung + 1) ELSE @ma END
       OUTPUT INSERTED.ma_dot WHERE id = @id`);
@@ -1431,12 +1446,12 @@ async function nopKeToan(body = {}, nguoi) {
         .query(`UPDATE ${TABLE} SET nop_kt_at = GETDATE(), nop_kt_dot = @dot, nop_kt_so_tien = @tien, updated_at = GETDATE()
                 WHERE id = @id AND nop_kt_at IS NULL`);
       if (!up.rowsAffected[0]) throw httpError(409, `${tenHs(x)} vừa được gửi kế toán bởi người khác`);
-      await log(x.id, "nop_ke_toan", `Gửi dữ liệu lên kế toán (đợt #${d.id})${ghiChu ? ` — ${ghiChu}` : ""}`, nguoi, { soTien: x.so_tien });
+      await log(x.id, "nop_ke_toan", `${daoTao ? "Đào tạo gửi" : "Gửi"} dữ liệu lên kế toán (đợt ${d.ma_dot || `#${d.id}`})${ghiChu ? ` — ${ghiChu}` : ""}`, nguoi, { soTien: x.so_tien });
     }
     return d;
   });
 
-  return { dot: { id: dot.id, ma_dot: dot.ma_dot, created_at: dot.created_at, nguoi, ghi_chu: ghiChu, so_hv: rows.length, tong_tien: tongTien }, data: rows };
+  return { dot: { id: dot.id, ma_dot: dot.ma_dot, nguon: daoTao ? "dao_tao" : "tiep_sinh", created_at: dot.created_at, nguoi, ghi_chu: ghiChu, so_hv: rows.length, tong_tien: tongTien }, data: rows, bo_qua: boQua };
 }
 
 // ─── Hồ sơ đã xoá ─────────────────────────────────────

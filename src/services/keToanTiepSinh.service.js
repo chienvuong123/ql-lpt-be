@@ -87,6 +87,9 @@ const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.
   h.chiet_khau, h.chiet_khau_phong, h.chiet_khau_nguoi, CONVERT(varchar(19), h.chiet_khau_at, 120) AS chiet_khau_at,
   h.nguoi_duyet, h.ly_do_bo_hoc, CONVERT(varchar(19), h.kt_bo_hoc_at, 120) AS kt_bo_hoc_at, h.kt_bo_hoc_nguoi, h.kt_bo_hoc_ghi_chu,
   h.bo_hoc_so_tien_cu,
+  -- Bên gửi lên kế toán: theo đợt đã gửi; chưa gửi mà nhập DS hàng loạt ở Vào khóa -> Đào tạo
+  CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
+       WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END AS nguon_gui,
   (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '') AS so_trung_cccd,
   (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
@@ -139,6 +142,12 @@ async function danhSach(query = {}) {
   if (query.dau_moi && String(query.dau_moi).trim()) {
     req.input("dm", mssql.NVarChar(255), String(query.dau_moi).trim());
     base.push("h.dau_moi = @dm");
+  }
+  // Bên gửi: tiep_sinh | dao_tao (nhập DS hàng loạt ở Vào khóa)
+  if (["tiep_sinh", "dao_tao"].includes(query.nguon)) {
+    const daoTao = `(CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
+      WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END)`;
+    base.push(`${daoTao} = '${query.nguon}'`);
   }
   // Lọc theo kỳ: Đã thu = có phiếu thu trong kỳ; Chưa thu = hồ sơ gửi/duyệt trong kỳ; DS học viên = gộp cả hai
   let daThuKy = TRANG_THAI_SQL.da_thu;
@@ -468,7 +477,7 @@ async function danhSachDot() {
   await dongBoPhaiThu();
   const pool = await connectSQL();
   const r = await pool.request().query(`
-    SELECT d.id, ISNULL(d.ma_dot, CONCAT('TS', FORMAT(d.created_at, 'yyMMddHHmmss'))) AS ma_dot, d.nguoi, d.ghi_chu,
+    SELECT d.id, ISNULL(d.ma_dot, CONCAT('TS', FORMAT(d.created_at, 'yyMMddHHmmss'))) AS ma_dot, ISNULL(d.nguon, 'tiep_sinh') AS nguon, d.nguoi, d.ghi_chu,
       CONVERT(varchar(19), d.created_at, 120) AS created_at,
       COUNT(h.id) AS so_hv,
       SUM(${CHO_DUYET_DOT}) AS cho_duyet,
@@ -477,7 +486,7 @@ async function danhSachDot() {
       ISNULL(SUM(CASE WHEN h.nop_kt_dot = d.id AND h.trang_thai <> 'bo_hoc' THEN CAST(h.nop_kt_so_tien AS BIGINT) ELSE 0 END), 0) AS tong_tien
     FROM ${NOP_KT_TABLE} d WITH (NOLOCK)
     LEFT JOIN ${TABLE} h WITH (NOLOCK) ON h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id
-    GROUP BY d.id, d.ma_dot, d.nguoi, d.ghi_chu, d.created_at
+    GROUP BY d.id, d.ma_dot, d.nguon, d.nguoi, d.ghi_chu, d.created_at
     HAVING COUNT(h.id) > 0
     ORDER BY CASE WHEN SUM(${CHO_DUYET_DOT}) > 0 THEN 0 ELSE 1 END, d.created_at DESC`);
   return r.recordset.map((d) => ({ ...d, tong_tien: Number(d.tong_tien) }));
@@ -510,7 +519,7 @@ function rowDot(hs, cfg, phieu, dotId) {
 
 async function layDot(pool, id) {
   const d = await pool.request().input("id", mssql.Int, Number(id)).query(`
-    SELECT id, ISNULL(ma_dot, CONCAT('TS', FORMAT(created_at, 'yyMMddHHmmss'))) AS ma_dot, nguoi, ghi_chu,
+    SELECT id, ISNULL(ma_dot, CONCAT('TS', FORMAT(created_at, 'yyMMddHHmmss'))) AS ma_dot, ISNULL(nguon, 'tiep_sinh') AS nguon, nguoi, ghi_chu,
       CONVERT(varchar(10), tu_ngay, 23) AS tu_ngay, CONVERT(varchar(10), den_ngay, 23) AS den_ngay,
       CONVERT(varchar(19), created_at, 120) AS created_at
     FROM ${NOP_KT_TABLE} WHERE id = @id`);

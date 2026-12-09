@@ -46,6 +46,7 @@ router.post("/xep-lop/lop/:id/them", c.xlThem);
 router.post("/xep-lop/lop/:id/quet", c.xlQuet);
 router.post("/xep-lop/lop/:id/bo", c.xlBo);
 router.post("/xep-lop/lop/:id/vao-khoa", c.xlVaoKhoa);
+router.post("/xep-lop/gui-ke-toan", c.xlGuiKeToan);
 router.get("/xep-lop/oto/xe", c.otoXe);
 router.get("/xep-lop/oto/giao-vien", c.otoGiaoVien);
 router.put("/xep-lop/oto/giao-vien", c.otoLuuGiaoVien);

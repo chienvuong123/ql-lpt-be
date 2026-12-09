@@ -160,6 +160,8 @@ module.exports = {
   boHoc: wrap((req) => service.boHoc(req.params.id, req.body, nguoiThaoTac(req)), "Đã chuyển học viên sang bỏ học"),
   nopKeToanList: wrap((req) => service.danhSachNopKeToan(req.query), "Lấy danh sách nộp kế toán thành công"),
   nopKeToan: wrap((req) => service.nopKeToan(req.body, nguoiThaoTac(req)), "Đã gửi dữ liệu lên kế toán"),
+  // Đào tạo gửi kế toán (sau khi nhập DS hàng loạt ở màn Vào khóa)
+  xlGuiKeToan: wrap((req) => service.nopKeToan(req.body, nguoiThaoTac(req), { nguon: "dao_tao" }), "Đào tạo đã gửi dữ liệu lên kế toán"),
   daXoa: wrap((req) => service.danhSachDaXoa(req.query), "Lấy danh sách hồ sơ đã xoá thành công"),
   dauMoi: wrap(() => service.danhSachDauMoi(), "Lấy danh sách đầu mối thành công"),
   xoaDauMoi: wrap((req) => service.xoaDauMoi(req.body?.ten), "Đã xoá đầu mối"),
