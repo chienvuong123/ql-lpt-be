@@ -70,6 +70,12 @@ const TRANG_THAI_SQL = {
   da_thu: DA_THU_SQL,
   cong_no: `(NOT ${DA_THU_SQL} AND h.kt_bo_hoc_at IS NULL)`, // còn lại: chưa thu đồng nào (bỏ học KT đã duyệt -> không còn nợ)
 };
+// Bên gửi lên kế toán (alias h): theo đợt đã gửi; chưa gửi mà nhập DS hàng loạt ở Vào khóa -> Đào tạo
+const NGUON_GUI_SQL = `(CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
+  WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END)`;
+/** Điều kiện lọc theo bên gửi (query.nguon = tiep_sinh | dao_tao); không lọc -> "1 = 1" */
+const locNguon = (query = {}) => (["tiep_sinh", "dao_tao"].includes(query.nguon) ? `${NGUON_GUI_SQL} = '${query.nguon}'` : "1 = 1");
+
 // Trạng thái từng hồ sơ: đã thu / thu thiếu (đã thu nhưng chưa đủ) / chờ thu (đã trình KT) / chưa trình KT
 const trangThaiThu = (r) =>
   r.trang_thai === "bo_hoc" ? (r.kt_bo_hoc_at ? "bo_hoc_da_duyet" : "bo_hoc")
@@ -88,8 +94,7 @@ const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.
   h.nguoi_duyet, h.ly_do_bo_hoc, CONVERT(varchar(19), h.kt_bo_hoc_at, 120) AS kt_bo_hoc_at, h.kt_bo_hoc_nguoi, h.kt_bo_hoc_ghi_chu,
   h.bo_hoc_so_tien_cu,
   -- Bên gửi lên kế toán: theo đợt đã gửi; chưa gửi mà nhập DS hàng loạt ở Vào khóa -> Đào tạo
-  CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
-       WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END AS nguon_gui,
+  ${NGUON_GUI_SQL} AS nguon_gui,
   (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '') AS so_trung_cccd,
   (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
@@ -144,11 +149,7 @@ async function danhSach(query = {}) {
     base.push("h.dau_moi = @dm");
   }
   // Bên gửi: tiep_sinh | dao_tao (nhập DS hàng loạt ở Vào khóa)
-  if (["tiep_sinh", "dao_tao"].includes(query.nguon)) {
-    const daoTao = `(CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
-      WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END)`;
-    base.push(`${daoTao} = '${query.nguon}'`);
-  }
+  if (["tiep_sinh", "dao_tao"].includes(query.nguon)) base.push(locNguon(query));
   // Lọc theo kỳ: Đã thu = có phiếu thu trong kỳ; Chưa thu = hồ sơ gửi/duyệt trong kỳ; DS học viên = gộp cả hai
   let daThuKy = TRANG_THAI_SQL.da_thu;
   let congNoKy = TRANG_THAI_SQL.cong_no;
@@ -205,6 +206,9 @@ async function thongKe(query = {}) {
   await dongBoPhaiThu();
   const pool = await connectSQL();
   const ky = docKy(query);
+  // Lọc theo bên gửi (Tiếp sinh / Đào tạo): hồ sơ theo điều kiện, phiếu thu theo hồ sơ của phiếu
+  const loc = locNguon(query);
+  const locPhieu = loc === "1 = 1" ? "1 = 1" : `EXISTS (SELECT 1 FROM ${TABLE} h WITH (NOLOCK) WHERE h.id = ${PHIEU_TABLE}.ho_so_id AND ${loc})`;
   const r = await pool.request().input("tu", mssql.VarChar(10), ky.tu).input("den", mssql.VarChar(10), ky.den).query(`
     DECLARE @d DATE = CAST(GETDATE() AS DATE);
     -- kỳ đang xem [@k0, @k1) và kỳ trước cùng độ dài [@t0, @k0)
@@ -237,7 +241,7 @@ async function thongKe(query = {}) {
       ISNULL(SUM(CAST(t.da_thu AS BIGINT)), 0) AS tq_da_thu,
       SUM(CASE WHEN h.nop_kt_at IS NOT NULL AND NOT (${DA_THU_SQL}) THEN 1 ELSE 0 END) AS tq_hv_con_lai,
       ISNULL(SUM(CASE WHEN h.nop_kt_at IS NOT NULL AND ISNULL(h.nop_kt_so_tien, 0) > t.da_thu THEN CAST(h.nop_kt_so_tien - t.da_thu AS BIGINT) ELSE 0 END), 0) AS tq_con_lai
-    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${PHAM_VI_SQL};
+    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${PHAM_VI_SQL} AND ${loc};
 
     -- 1: tiền thu
     SELECT
@@ -251,23 +255,23 @@ async function thongKe(query = {}) {
       ISNULL(SUM(CASE WHEN created_at >= @y AND created_at < @d THEN CAST(so_tien AS BIGINT) END), 0) AS tien_hom_qua,
       ISNULL(SUM(CASE WHEN created_at >= @m0 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang,
       ISNULL(SUM(CASE WHEN created_at >= @pm0 AND created_at < @pmCut THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang_truoc_cung_ky
-    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END;
+    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END AND ${locPhieu};
 
     -- 2: tiền thu theo ngày trong tháng (biểu đồ)
     SELECT CONVERT(varchar(10), CAST(created_at AS DATE), 23) AS ngay, SUM(CAST(so_tien AS BIGINT)) AS tien
-    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= @m0
+    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= @m0 AND ${locPhieu}
     GROUP BY CAST(created_at AS DATE) ORDER BY ngay;
 
     -- 3: khoá học (loại hình) nhiều hồ sơ nhất
-    SELECT TOP 1 ISNULL(loai_hinh, hang) AS ten, COUNT(*) AS so_luong,
-      (SELECT COUNT(*) FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL) AS tong
-    FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_at IS NOT NULL
-    GROUP BY ISNULL(loai_hinh, hang) ORDER BY COUNT(*) DESC;
+    SELECT TOP 1 ISNULL(h.loai_hinh, h.hang) AS ten, COUNT(*) AS so_luong,
+      (SELECT COUNT(*) FROM ${TABLE} h WITH (NOLOCK) WHERE h.nop_kt_at IS NOT NULL AND ${loc}) AS tong
+    FROM ${TABLE} h WITH (NOLOCK) WHERE h.nop_kt_at IS NOT NULL AND ${loc}
+    GROUP BY ISNULL(h.loai_hinh, h.hang) ORDER BY COUNT(*) DESC;
 
     -- 4: hồ sơ chờ thu trong kỳ (để tính số tiền chờ thu)
     SELECT h.id, h.nop_kt_so_tien AS phai_thu, CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
-    WHERE ${PHAM_VI_SQL} AND ${TRANG_THAI_SQL.cong_no}
+    WHERE ${PHAM_VI_SQL} AND ${TRANG_THAI_SQL.cong_no} AND ${loc}
       AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @k0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k1;
   `);
   // Hồ sơ chưa trình KT chưa chốt số phải thu -> tính theo dữ liệu hiện tại (theo lô, tránh giới hạn tham số SQL)
