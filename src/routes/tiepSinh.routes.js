@@ -36,6 +36,7 @@ router.get("/xep-lop/dau-moi", c.xlDauMoi);
 router.put("/xep-lop/dau-moi", c.xlLuuDauMoi);
 router.get("/xep-lop/dau-moi/chi-tiet", c.xlChiTietDauMoi);
 router.post("/xep-lop/dau-moi/doi", c.xlDoiDauMoi);
+router.post("/xep-lop/dau-moi/bo-ctv", c.xlBoCtv);
 router.get("/xep-lop/lop", c.xlLop);
 router.post("/xep-lop/lop", c.xlTaoLop);
 router.get("/xep-lop/lop/:id", c.xlChiTietLop);

@@ -55,6 +55,9 @@ function ensureTables() {
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'nv_phu_trach') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD nv_phu_trach NVARCHAR(255) NULL;
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'ghi_chu') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD ghi_chu NVARCHAR(500) NULL;
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'han_thu') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD han_thu DATE NULL;
+      -- Quản lý CTV (cộng tác viên): chỉ đầu mối được thêm làm CTV mới hiện ở màn Quản lý CTV, mã riêng CTVxxx
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'la_ctv') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD la_ctv BIT NOT NULL CONSTRAINT DF_ts_dau_moi_la_ctv DEFAULT 0;
+      IF COL_LENGTH('${DAU_MOI_TABLE}', 'ma_ctv') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD ma_ctv NVARCHAR(20) NULL;
       -- Khai giảng: thông tin lớp + công việc chuẩn bị
       IF COL_LENGTH('${LOP_TABLE}', 'nguoi_phu_trach') IS NULL ALTER TABLE ${LOP_TABLE} ADD nguoi_phu_trach NVARCHAR(255) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'phong_hoc') IS NULL ALTER TABLE ${LOP_TABLE} ADD phong_hoc NVARCHAR(255) NULL;
@@ -350,7 +353,7 @@ async function traCuu(ma) {
 
 // ─── Quản lý đầu mối ─────────────────────────────
 const MAC_DINH_DM = "TT";
-const DM_INFO = `dm.ma, dm.ten, dm.dien_thoai, dm.nv_phu_trach, dm.ghi_chu, CONVERT(varchar(10), dm.han_thu, 23) AS han_thu, dm.so_lan`;
+const DM_INFO = `ISNULL(dm.ma_ctv, dm.ma) AS ma, dm.la_ctv, dm.ten, dm.dien_thoai, dm.nv_phu_trach, dm.ghi_chu, CONVERT(varchar(10), dm.han_thu, 23) AS han_thu, dm.so_lan`;
 // HV còn nợ học phí: chưa bỏ học và (chưa thu đồng nào, hoặc thu chưa đủ số đã chốt)
 const CHUA_THU_SQL = "h.bo_hoc_at IS NULL AND (t.da_thu = 0 OR (h.nop_kt_so_tien IS NOT NULL AND t.da_thu < h.nop_kt_so_tien))";
 
@@ -387,7 +390,8 @@ async function danhSachDauMoi() {
     SELECT ${DM_INFO}, ISNULL(hv.tong, 0) AS tong, ISNULL(hv.chua_thu, 0) AS chua_thu,
       ISNULL(hv.cho_xep, 0) AS cho_xep, ISNULL(hv.da_xep, 0) AS da_xep
     FROM ${DAU_MOI_TABLE} dm LEFT JOIN hv ON hv.dau_moi = dm.ten
-    ORDER BY CASE WHEN dm.ten = N'${MAC_DINH_DM}' THEN 1 ELSE 0 END, ISNULL(hv.tong, 0) DESC, dm.ma;
+    WHERE dm.la_ctv = 1
+    ORDER BY ISNULL(hv.tong, 0) DESC, dm.ma_ctv;
 
     SELECT DISTINCT v FROM (
       SELECT nv_phu_trach AS v FROM ${DAU_MOI_TABLE} UNION SELECT nguoi_tiep_nhan FROM ${TABLE} WITH (NOLOCK)
@@ -454,7 +458,8 @@ async function chiTietDauMoi(ten) {
   };
 }
 
-/** Thêm / sửa đầu mối: tên, SĐT, NV phụ trách, ghi chú, hạn thu (đổi tên -> cập nhật luôn hồ sơ đang dùng tên cũ) */
+/** Thêm / sửa CTV: tên, SĐT, NV phụ trách, ghi chú, hạn thu (đổi tên -> cập nhật luôn hồ sơ đang dùng tên cũ).
+ *  Tên trùng 1 đầu mối đã có (chưa là CTV) -> đánh dấu đầu mối đó là CTV, giữ nguyên học viên của họ. */
 async function luuDauMoi(body = {}) {
   await ensureTables();
   const ten = chuoi(String(body.ten || "").replace(/\s+/g, " "));
@@ -465,8 +470,9 @@ async function luuDauMoi(body = {}) {
   if (han && !/^\d{4}-\d{2}-\d{2}$/.test(han)) throw httpError(400, "Hạn thu không hợp lệ");
   const pool = await connectSQL();
   if (!tenCu || tenCu !== ten) {
-    const trung = await pool.request().input("ten", mssql.NVarChar(255), ten).query(`SELECT 1 AS x FROM ${DAU_MOI_TABLE} WHERE ten = @ten`);
-    if (trung.recordset.length) throw httpError(400, `Đầu mối "${ten}" đã có`);
+    const trung = await pool.request().input("ten", mssql.NVarChar(255), ten).query(`SELECT la_ctv FROM ${DAU_MOI_TABLE} WHERE ten = @ten`);
+    const daCo = trung.recordset[0];
+    if (daCo && (tenCu || daCo.la_ctv)) throw httpError(400, daCo.la_ctv ? `CTV "${ten}" đã có` : `Tên "${ten}" đang là đầu mối khác, không đổi tên trùng được`);
   }
   await trongGiaoDich(async (tx) => {
     await new mssql.Request(tx).input("ten", mssql.NVarChar(255), ten).input("cu", mssql.NVarChar(255), tenCu)
@@ -481,10 +487,32 @@ async function luuDauMoi(body = {}) {
           UPDATE ${TABLE} SET dau_moi = @ten WHERE dau_moi = @cu;
         END
         MERGE ${DAU_MOI_TABLE} t USING (SELECT ISNULL(@ten, '') AS ten) s ON t.ten = s.ten
-        WHEN MATCHED THEN UPDATE SET dien_thoai = @sdt, nv_phu_trach = @nv, ghi_chu = @gc, han_thu = CONVERT(date, @han, 23), updated_at = GETDATE()
-        WHEN NOT MATCHED THEN INSERT (ten, so_lan, dien_thoai, nv_phu_trach, ghi_chu, han_thu) VALUES (@ten, 0, @sdt, @nv, @gc, CONVERT(date, @han, 23));`);
+        WHEN MATCHED THEN UPDATE SET -- thêm mới trùng tên đầu mối đã có: ô để trống thì giữ thông tin cũ
+          dien_thoai = CASE WHEN @cu IS NULL THEN ISNULL(@sdt, t.dien_thoai) ELSE @sdt END,
+          nv_phu_trach = CASE WHEN @cu IS NULL THEN ISNULL(@nv, t.nv_phu_trach) ELSE @nv END,
+          ghi_chu = CASE WHEN @cu IS NULL THEN ISNULL(@gc, t.ghi_chu) ELSE @gc END,
+          han_thu = CASE WHEN @cu IS NULL THEN ISNULL(CONVERT(date, @han, 23), t.han_thu) ELSE CONVERT(date, @han, 23) END,
+          la_ctv = 1, updated_at = GETDATE()
+        WHEN NOT MATCHED THEN INSERT (ten, so_lan, dien_thoai, nv_phu_trach, ghi_chu, han_thu, la_ctv) VALUES (@ten, 0, @sdt, @nv, @gc, CONVERT(date, @han, 23), 1);
+        -- cấp mã CTVxxx cho CTV mới
+        IF EXISTS (SELECT 1 FROM ${DAU_MOI_TABLE} WHERE ten = @ten AND ma_ctv IS NULL)
+          UPDATE ${DAU_MOI_TABLE} SET ma_ctv = N'CTV' + RIGHT('000' + CAST(n AS varchar(10)), CASE WHEN n > 999 THEN 4 ELSE 3 END)
+          FROM (SELECT ISNULL(MAX(TRY_CAST(SUBSTRING(ma_ctv, 4, 10) AS INT)), 0) + 1 AS n FROM ${DAU_MOI_TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ctv IS NOT NULL) x
+          WHERE ten = @ten;`);
   });
   return chiTietDauMoi(ten);
+}
+
+/** Bỏ 1 người khỏi danh sách CTV (học viên vẫn giữ đầu mối cũ; thêm lại sau thì giữ nguyên mã CTV) */
+async function boCtv(body = {}) {
+  await ensureTables();
+  const ten = chuoi(body.ten);
+  if (!ten) throw httpError(400, "Thiếu tên CTV");
+  const pool = await connectSQL();
+  const r = await pool.request().input("ten", mssql.NVarChar(255), ten)
+    .query(`UPDATE ${DAU_MOI_TABLE} SET la_ctv = 0, updated_at = GETDATE() WHERE ten = @ten AND la_ctv = 1; SELECT @@ROWCOUNT AS n;`);
+  if (!r.recordset[0].n) throw httpError(404, `Không tìm thấy CTV ${ten}`);
+  return { ten };
 }
 
 /** Đổi đầu mối cho nhiều học viên (để trống = về đầu mối mặc định TT, tức "xoá khỏi đầu mối") */
@@ -694,5 +722,5 @@ async function khaiGiang(id, nguoi = null) {
 }
 
 module.exports = {
-  danhSachKhaiGiang, taoLopKhaiGiang, suaKhaiGiang, khaiGiang, danhSachLop, taoLop, suaLop, xoaLop, duDieuKien, chiTietLop, themVaoLop, traCuu, danhSachDauMoi, chiTietDauMoi, luuDauMoi, doiDauMoi, quetQr, boKhoiLop, vaoKhoa, LOG_TABLE,
+  danhSachKhaiGiang, taoLopKhaiGiang, suaKhaiGiang, khaiGiang, danhSachLop, taoLop, suaLop, xoaLop, duDieuKien, chiTietLop, themVaoLop, traCuu, danhSachDauMoi, chiTietDauMoi, luuDauMoi, doiDauMoi, boCtv, quetQr, boKhoiLop, vaoKhoa, LOG_TABLE,
   _internal: { ensureTables, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, DU_DIEU_KIEN, HV_COLUMNS, TT_LOP, layLop, canDuKien, phaiThuTam, rowKhaiGiang, chuoi, httpError, trongGiaoDich } };

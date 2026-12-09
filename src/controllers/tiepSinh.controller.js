@@ -6,6 +6,7 @@ const xepLop = require("../services/xepLop.service");
 const lopHocVien = require("../services/lopHocVien.service");
 const tienDo = require("../services/tienDoLop.service");
 const responseHelper = require("../helpers/response.helper");
+const jwt = require("jsonwebtoken");
 
 // Tên người thao tác do FE gửi lên (giống các màn khác, chưa dùng JWT)
 const nguoiThaoTac = (req) => {
@@ -16,6 +17,18 @@ const nguoiThaoTac = (req) => {
   } catch {
     return String(raw).slice(0, 255);
   }
+};
+
+// Chỉ tài khoản admin (Quản trị hệ thống) — đọc role từ token đăng nhập (Authorization: Bearer ...)
+const canAdmin = (req, viec) => {
+  const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  let role = null;
+  try {
+    role = token ? jwt.verify(token, process.env.JWT_SECRET)?.role : null;
+  } catch {
+    role = null;
+  }
+  if (role !== "admin") throw Object.assign(new Error(`Chỉ tài khoản admin mới được ${viec}`), { status: 403, statusCode: 403 });
 };
 
 const wrap = (fn, message) => async (req, res, next) => {
@@ -65,7 +78,10 @@ module.exports = {
   xlThem: wrap((req) => xepLop.themVaoLop(req.params.id, req.body?.ids, nguoiThaoTac(req)), "Đã đưa học viên vào lớp"),
   xlTraCuu: wrap((req) => xepLop.traCuu(req.query.ma), "Đã tìm thấy hồ sơ"),
   xlDauMoi: wrap(() => xepLop.danhSachDauMoi(), "Lấy danh sách đầu mối thành công"),
-  xlLuuDauMoi: wrap((req) => xepLop.luuDauMoi(req.body), "Đã lưu đầu mối"),
+  xlLuuDauMoi: wrap((req) => {
+    if (!req.body?.ten_cu) canAdmin(req, "thêm CTV");
+    return xepLop.luuDauMoi(req.body);
+  }, "Đã lưu CTV"),
   // Popup "Danh sách học viên trong lớp"
   lhvDanhSach: wrap((req) => lopHocVien.hocVienLop(req.params.id), "Lấy học viên trong lớp thành công"),
   lhvChiTiet: wrap((req) => lopHocVien.chiTietHocVien(req.params.id), "Lấy thông tin học viên thành công"),
@@ -93,6 +109,10 @@ module.exports = {
   },
   xlChiTietDauMoi: wrap((req) => xepLop.chiTietDauMoi(req.query.ten), "Lấy chi tiết đầu mối thành công"),
   xlDoiDauMoi: wrap((req) => xepLop.doiDauMoi(req.body, nguoiThaoTac(req)), "Đã đổi đầu mối"),
+  xlBoCtv: wrap((req) => {
+    canAdmin(req, "bỏ CTV");
+    return xepLop.boCtv(req.body);
+  }, "Đã bỏ khỏi danh sách CTV"),
   xlQuet: wrap((req) => xepLop.quetQr(req.params.id, req.body?.ma, nguoiThaoTac(req), req.body), "Đã thêm học viên vào lớp"),
   xlBo: wrap((req) => xepLop.boKhoiLop(req.params.id, req.body?.ids, nguoiThaoTac(req)), "Đã bỏ học viên khỏi lớp"),
   xlVaoKhoa: wrap((req) => xepLop.vaoKhoa(req.params.id, nguoiThaoTac(req)), "Đã vào khoá"),
