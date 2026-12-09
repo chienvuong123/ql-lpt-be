@@ -18,7 +18,12 @@ const Parser = require("../utils/googleSheetA1ExcelParser");
 const { normalizeCccd } = require("../utils/cccd.util");
 const { luuAnh, docAnh } = require("../helpers/anhTiepSinh.helper");
 
-const TABLE = "ho_so_tiep_sinh";
+// Hồ sơ tách 2 bảng: Tiếp sinh tự tiếp nhận / Đào tạo nhập DS hàng loạt (màn Vào khóa).
+// TABLE = VIEW gộp 2 bảng cho Kế toán, Vào khóa, lớp... (sửa / xoá qua VIEW được trigger chuyển về đúng bảng gốc).
+const TS_TABLE = "ho_so_tiep_sinh";
+const DT_TABLE = "ho_so_dao_tao";
+const TABLE = "ho_so_hoc_vien";
+const DT_ID_BAT_DAU = 100000000; // id hồ sơ Đào tạo tách dải riêng -> không trùng id hồ sơ Tiếp sinh (phiếu thu, lịch sử... nối theo id)
 const LOG_TABLE = "ho_so_tiep_sinh_log";
 const CFG_TABLE = "tiep_sinh_cau_hinh";
 // Danh sách đầu mối tuyển sinh chuẩn (NV tiếp sinh đã nhập) — để gợi ý lần sau
@@ -86,9 +91,9 @@ function ensureTables() {
   _initPromise = (async () => {
     const pool = await connectSQL();
     await pool.request().query(`
-      IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${TABLE}')
+      IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${TS_TABLE}')
       BEGIN
-        CREATE TABLE ${TABLE} (
+        CREATE TABLE ${TS_TABLE} (
           id INT IDENTITY(1,1) PRIMARY KEY,
           ma_ho_so VARCHAR(30) NULL,
           so_thu_tu INT NULL,
@@ -124,9 +129,9 @@ function ensureTables() {
           created_at DATETIME NOT NULL DEFAULT GETDATE(),
           updated_at DATETIME NOT NULL DEFAULT GETDATE()
         );
-        CREATE INDEX IX_${TABLE}_cccd ON ${TABLE}(cccd);
-        CREATE INDEX IX_${TABLE}_thoi_gian_khai ON ${TABLE}(thoi_gian_khai) INCLUDE (trang_thai, hang);
-        CREATE INDEX IX_${TABLE}_trang_thai ON ${TABLE}(trang_thai, thoi_gian_khai);
+        CREATE INDEX IX_${TS_TABLE}_cccd ON ${TS_TABLE}(cccd);
+        CREATE INDEX IX_${TS_TABLE}_thoi_gian_khai ON ${TS_TABLE}(thoi_gian_khai) INCLUDE (trang_thai, hang);
+        CREATE INDEX IX_${TS_TABLE}_trang_thai ON ${TS_TABLE}(trang_thai, thoi_gian_khai);
       END
 
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${LOG_TABLE}')
@@ -151,22 +156,22 @@ function ensureTables() {
         );
       END
 
-      IF COL_LENGTH('${TABLE}', 'loai_hinh') IS NULL ALTER TABLE ${TABLE} ADD loai_hinh NVARCHAR(100) NULL;
-      IF COL_LENGTH('${TABLE}', 'kham_suc_khoe') IS NULL ALTER TABLE ${TABLE} ADD kham_suc_khoe NVARCHAR(100) NULL;
-      IF COL_LENGTH('${TABLE}', 'tong_thu') IS NULL ALTER TABLE ${TABLE} ADD tong_thu INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'loai_hinh') IS NULL ALTER TABLE ${TS_TABLE} ADD loai_hinh NVARCHAR(100) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kham_suc_khoe') IS NULL ALTER TABLE ${TS_TABLE} ADD kham_suc_khoe NVARCHAR(100) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'tong_thu') IS NULL ALTER TABLE ${TS_TABLE} ADD tong_thu INT NULL;
 
       -- Mã hồ sơ cũ "HSyyyyMMdd001" -> mã mới "yyMMddXXXX"
-      UPDATE ${TABLE}
+      UPDATE ${TS_TABLE}
         SET ma_ho_so = CONCAT(FORMAT(thoi_gian_khai, 'yyMMdd'), RIGHT('0000' + CAST(so_thu_tu AS VARCHAR(10)), 4))
         WHERE ma_ho_so LIKE 'HS%' AND so_thu_tu IS NOT NULL;
 
       -- Nghiệp vụ sau duyệt: chuyển học phí / phí khám, chuyển hạng, bỏ học
-      IF COL_LENGTH('${TABLE}', 'tien_duoc_chuyen') IS NULL ALTER TABLE ${TABLE} ADD tien_duoc_chuyen INT NOT NULL DEFAULT 0;
-      IF COL_LENGTH('${TABLE}', 'bo_hoc_at') IS NULL ALTER TABLE ${TABLE} ADD bo_hoc_at DATETIME NULL;
-      IF COL_LENGTH('${TABLE}', 'ly_do_bo_hoc') IS NULL ALTER TABLE ${TABLE} ADD ly_do_bo_hoc NVARCHAR(500) NULL;
-      IF COL_LENGTH('${TABLE}', 'da_vao_khoa') IS NULL ALTER TABLE ${TABLE} ADD da_vao_khoa BIT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'tien_duoc_chuyen') IS NULL ALTER TABLE ${TS_TABLE} ADD tien_duoc_chuyen INT NOT NULL DEFAULT 0;
+      IF COL_LENGTH('${TS_TABLE}', 'bo_hoc_at') IS NULL ALTER TABLE ${TS_TABLE} ADD bo_hoc_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'ly_do_bo_hoc') IS NULL ALTER TABLE ${TS_TABLE} ADD ly_do_bo_hoc NVARCHAR(500) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'da_vao_khoa') IS NULL ALTER TABLE ${TS_TABLE} ADD da_vao_khoa BIT NULL;
       -- Duyệt có điều kiện: vẫn duyệt/in nhưng hồ sơ còn thiếu/sai -> nằm trong mục "Cần bổ sung"
-      IF COL_LENGTH('${TABLE}', 'can_bo_sung_sau') IS NULL ALTER TABLE ${TABLE} ADD can_bo_sung_sau BIT NOT NULL DEFAULT 0;
+      IF COL_LENGTH('${TS_TABLE}', 'can_bo_sung_sau') IS NULL ALTER TABLE ${TS_TABLE} ADD can_bo_sung_sau BIT NOT NULL DEFAULT 0;
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${XOA_TABLE}')
       BEGIN
         CREATE TABLE ${XOA_TABLE} (
@@ -185,12 +190,12 @@ function ensureTables() {
         );
         CREATE INDEX IX_${XOA_TABLE}_xoa_at ON ${XOA_TABLE}(xoa_at);
       END
-      IF COL_LENGTH('${TABLE}', 'ngay_kham') IS NULL ALTER TABLE ${TABLE} ADD ngay_kham DATE NULL;
-      IF COL_LENGTH('${TABLE}', 'gplx_hang') IS NULL ALTER TABLE ${TABLE} ADD gplx_hang NVARCHAR(20) NULL;
-      IF COL_LENGTH('${TABLE}', 'gplx_so') IS NULL ALTER TABLE ${TABLE} ADD gplx_so VARCHAR(20) NULL;
-      IF COL_LENGTH('${TABLE}', 'gplx_ngay_cap') IS NULL ALTER TABLE ${TABLE} ADD gplx_ngay_cap DATE NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'ngay_kham') IS NULL ALTER TABLE ${TS_TABLE} ADD ngay_kham DATE NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'gplx_hang') IS NULL ALTER TABLE ${TS_TABLE} ADD gplx_hang NVARCHAR(20) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'gplx_so') IS NULL ALTER TABLE ${TS_TABLE} ADD gplx_so VARCHAR(20) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'gplx_ngay_cap') IS NULL ALTER TABLE ${TS_TABLE} ADD gplx_ngay_cap DATE NULL;
       -- Nhập DS hàng loạt từ màn Vào khóa: vào thẳng danh sách xếp lớp, không chờ kế toán thu phí
-      IF COL_LENGTH('${TABLE}', 'nhap_vao_khoa') IS NULL ALTER TABLE ${TABLE} ADD nhap_vao_khoa BIT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'nhap_vao_khoa') IS NULL ALTER TABLE ${TS_TABLE} ADD nhap_vao_khoa BIT NULL;
       IF COL_LENGTH('${LOG_TABLE}', 'so_tien') IS NULL ALTER TABLE ${LOG_TABLE} ADD so_tien INT NULL;
       IF COL_LENGTH('${LOG_TABLE}', 'doi_tac_id') IS NULL ALTER TABLE ${LOG_TABLE} ADD doi_tac_id INT NULL;
 
@@ -203,7 +208,7 @@ function ensureTables() {
         );
         INSERT INTO ${DAU_MOI_TABLE}(ten, so_lan) VALUES (N'${DAU_MOI_MAC_DINH}', 0);
       END
-      UPDATE ${TABLE} SET dau_moi = N'${DAU_MOI_MAC_DINH}' WHERE dau_moi IS NULL OR LTRIM(RTRIM(dau_moi)) = '';
+      UPDATE ${TS_TABLE} SET dau_moi = N'${DAU_MOI_MAC_DINH}' WHERE dau_moi IS NULL OR LTRIM(RTRIM(dau_moi)) = '';
 
       -- Nộp kế toán: mỗi lần gửi = 1 đợt; hồ sơ đã gửi ghi lại đợt + thời điểm
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${NOP_KT_TABLE}')
@@ -219,29 +224,38 @@ function ensureTables() {
           created_at DATETIME NOT NULL DEFAULT GETDATE()
         );
       END
-      IF COL_LENGTH('${TABLE}', 'nop_kt_at') IS NULL ALTER TABLE ${TABLE} ADD nop_kt_at DATETIME NULL;
-      IF COL_LENGTH('${TABLE}', 'nop_kt_dot') IS NULL ALTER TABLE ${TABLE} ADD nop_kt_dot INT NULL;
-      IF COL_LENGTH('${TABLE}', 'nop_kt_so_tien') IS NULL ALTER TABLE ${TABLE} ADD nop_kt_so_tien INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'nop_kt_at') IS NULL ALTER TABLE ${TS_TABLE} ADD nop_kt_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'nop_kt_dot') IS NULL ALTER TABLE ${TS_TABLE} ADD nop_kt_dot INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'nop_kt_so_tien') IS NULL ALTER TABLE ${TS_TABLE} ADD nop_kt_so_tien INT NULL;
       -- Kế toán duyệt thu -> khoá dữ liệu hồ sơ (tiếp sinh không sửa được nữa)
-      IF COL_LENGTH('${TABLE}', 'kt_duyet_at') IS NULL ALTER TABLE ${TABLE} ADD kt_duyet_at DATETIME NULL;
-      IF COL_LENGTH('${TABLE}', 'kt_nguoi_duyet') IS NULL ALTER TABLE ${TABLE} ADD kt_nguoi_duyet NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kt_duyet_at') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_duyet_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kt_nguoi_duyet') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_nguoi_duyet NVARCHAR(255) NULL;
       -- Bỏ học: tiếp sinh báo kế toán (theo đợt gửi) -> kế toán duyệt -> học phí về 0 (giữ số tiền cũ)
       -- Ẩn khỏi "Hàng đợi tiếp nhận" (HV làm thủ tục trước, đến sau)
-      IF COL_LENGTH('${TABLE}', 'an_hang_doi') IS NULL ALTER TABLE ${TABLE} ADD an_hang_doi BIT NOT NULL DEFAULT 0;
-      IF COL_LENGTH('${TABLE}', 'bo_hoc_dot') IS NULL ALTER TABLE ${TABLE} ADD bo_hoc_dot INT NULL;
-      IF COL_LENGTH('${TABLE}', 'kt_bo_hoc_at') IS NULL ALTER TABLE ${TABLE} ADD kt_bo_hoc_at DATETIME NULL;
-      IF COL_LENGTH('${TABLE}', 'kt_bo_hoc_nguoi') IS NULL ALTER TABLE ${TABLE} ADD kt_bo_hoc_nguoi NVARCHAR(255) NULL;
-      IF COL_LENGTH('${TABLE}', 'kt_bo_hoc_ghi_chu') IS NULL ALTER TABLE ${TABLE} ADD kt_bo_hoc_ghi_chu NVARCHAR(500) NULL;
-      IF COL_LENGTH('${TABLE}', 'bo_hoc_so_tien_cu') IS NULL ALTER TABLE ${TABLE} ADD bo_hoc_so_tien_cu INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'an_hang_doi') IS NULL ALTER TABLE ${TS_TABLE} ADD an_hang_doi BIT NOT NULL DEFAULT 0;
+      IF COL_LENGTH('${TS_TABLE}', 'bo_hoc_dot') IS NULL ALTER TABLE ${TS_TABLE} ADD bo_hoc_dot INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_at') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_nguoi') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_nguoi NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_ghi_chu') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_ghi_chu NVARCHAR(500) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'bo_hoc_so_tien_cu') IS NULL ALTER TABLE ${TS_TABLE} ADD bo_hoc_so_tien_cu INT NULL;
       -- Học viên vào lớp đã khai giảng -> khoá dữ liệu hồ sơ (thay cho mốc kế toán duyệt thu)
-      IF COL_LENGTH('${TABLE}', 'khai_giang_at') IS NULL ALTER TABLE ${TABLE} ADD khai_giang_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'khai_giang_at') IS NULL ALTER TABLE ${TS_TABLE} ADD khai_giang_at DATETIME NULL;
       -- Chiết khấu (giảm trừ lệ phí, VNĐ) — tiếp sinh hoặc kế toán nhập
-      IF COL_LENGTH('${TABLE}', 'chiet_khau') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau INT NOT NULL DEFAULT 0;
-      IF COL_LENGTH('${TABLE}', 'chiet_khau_phong') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_phong NVARCHAR(50) NULL;
-      IF COL_LENGTH('${TABLE}', 'chiet_khau_nguoi') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_nguoi NVARCHAR(255) NULL;
-      IF COL_LENGTH('${TABLE}', 'chiet_khau_at') IS NULL ALTER TABLE ${TABLE} ADD chiet_khau_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'chiet_khau') IS NULL ALTER TABLE ${TS_TABLE} ADD chiet_khau INT NOT NULL DEFAULT 0;
+      IF COL_LENGTH('${TS_TABLE}', 'chiet_khau_phong') IS NULL ALTER TABLE ${TS_TABLE} ADD chiet_khau_phong NVARCHAR(50) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'chiet_khau_nguoi') IS NULL ALTER TABLE ${TS_TABLE} ADD chiet_khau_nguoi NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'chiet_khau_at') IS NULL ALTER TABLE ${TS_TABLE} ADD chiet_khau_at DATETIME NULL;
       -- Mã hồ sơ cũ (yyMMddXXXX) giữ lại để QR đã in vẫn quét được
-      IF COL_LENGTH('${TABLE}', 'ma_ho_so_cu') IS NULL ALTER TABLE ${TABLE} ADD ma_ho_so_cu VARCHAR(30) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'ma_ho_so_cu') IS NULL ALTER TABLE ${TS_TABLE} ADD ma_ho_so_cu VARCHAR(30) NULL;
+      -- Cột của Vào khóa / lớp học (trước đây các màn đó tự thêm) — thêm ở đây để bảng Đào tạo + VIEW gộp đủ cột
+      IF COL_LENGTH('${TS_TABLE}', 'lop_id') IS NULL ALTER TABLE ${TS_TABLE} ADD lop_id INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'xep_lop_at') IS NULL ALTER TABLE ${TS_TABLE} ADD xep_lop_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'nhom_id') IS NULL ALTER TABLE ${TS_TABLE} ADD nhom_id INT NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'thoi_gian_kham') IS NULL ALTER TABLE ${TS_TABLE} ADD thoi_gian_kham DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'sat_hach_at') IS NULL ALTER TABLE ${TS_TABLE} ADD sat_hach_at DATETIME NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'hoan_thanh_at') IS NULL ALTER TABLE ${TS_TABLE} ADD hoan_thanh_at DATETIME NULL;
+      IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_${TS_TABLE}_lop_id')
+        EXEC('CREATE INDEX IX_${TS_TABLE}_lop_id ON ${TS_TABLE}(lop_id)');
       -- Mã đợt gửi: TS + yyMMddHHmmss (thời điểm gửi)
       IF COL_LENGTH('${NOP_KT_TABLE}', 'ma_dot') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD ma_dot VARCHAR(30) NULL;
       -- Bên gửi đợt lên kế toán: tiep_sinh (mặc định, NULL) | dao_tao (nhập DS hàng loạt ở màn Vào khóa)
@@ -256,11 +270,100 @@ function ensureTables() {
       WHERE n.ma_dot IS NULL OR n.ma_dot LIKE 'TS-%';
     `);
     await doiMaHoSoCu(pool);
+    await taoBangDaoTao(pool);
   })().catch((err) => {
     _initPromise = null;
     throw err;
   });
   return _initPromise;
+}
+
+/**
+ * Bảng hồ sơ Đào tạo (nhập DS hàng loạt ở Vào khóa) — cùng cấu trúc bảng Tiếp sinh, id dải riêng.
+ * - Thêm cột còn thiếu theo bảng Tiếp sinh (các màn khác thêm cột vào bảng Tiếp sinh)
+ * - VIEW gộp ho_so_hoc_vien + trigger INSTEAD OF UPDATE / DELETE chuyển thao tác về đúng bảng gốc
+ * - Chuyển hồ sơ nhập hàng loạt cũ (đang nằm ở bảng Tiếp sinh) sang, giữ nguyên id
+ */
+async function taoBangDaoTao(pool) {
+  const docCot = async (t) => (await pool.request().input("t", mssql.NVarChar(128), t).query(`
+    SELECT c.name, ty.name AS kieu, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, dc.definition AS mac_dinh
+    FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+    LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+    WHERE c.object_id = OBJECT_ID(@t) ORDER BY c.column_id`)).recordset;
+  const kieu = (c) => {
+    const k = c.kieu.toLowerCase();
+    if (["varchar", "char", "varbinary", "binary"].includes(k)) return `${k}(${c.max_length === -1 ? "MAX" : c.max_length})`;
+    if (["nvarchar", "nchar"].includes(k)) return `${k}(${c.max_length === -1 ? "MAX" : c.max_length / 2})`;
+    if (["decimal", "numeric"].includes(k)) return `${k}(${c.precision},${c.scale})`;
+    if (["datetime2", "time", "datetimeoffset"].includes(k)) return `${k}(${c.scale})`;
+    return k;
+  };
+  // cột NOT NULL không có mặc định -> để NULL được (thêm vào bảng đã có dữ liệu)
+  const dinhNghia = (c) => `[${c.name}] ${kieu(c)} ${c.is_nullable || !c.mac_dinh ? "NULL" : "NOT NULL"}${c.mac_dinh ? ` DEFAULT ${c.mac_dinh}` : ""}`;
+
+  const ts = await docCot(TS_TABLE);
+  const khac = ts.filter((c) => c.name !== "id");
+  let dt = await docCot(DT_TABLE);
+  if (!dt.length) {
+    await pool.request().query(`
+      CREATE TABLE ${DT_TABLE} (id INT IDENTITY(${DT_ID_BAT_DAU},1) PRIMARY KEY, ${khac.map(dinhNghia).join(", ")});
+      CREATE INDEX IX_${DT_TABLE}_cccd ON ${DT_TABLE}(cccd);
+      CREATE INDEX IX_${DT_TABLE}_lop_id ON ${DT_TABLE}(lop_id);
+      CREATE INDEX IX_${DT_TABLE}_trang_thai ON ${DT_TABLE}(trang_thai, thoi_gian_khai);`);
+    dt = await docCot(DT_TABLE);
+  } else {
+    const co = new Set(dt.map((c) => c.name));
+    const thieu = khac.filter((c) => !co.has(c.name));
+    if (thieu.length) {
+      await pool.request().query(thieu.map((c) => `ALTER TABLE ${DT_TABLE} ADD ${dinhNghia(c)};`).join("\n"));
+      dt = await docCot(DT_TABLE);
+    }
+  }
+
+  // VIEW + trigger: tạo lại khi cột đổi (hoặc chưa có)
+  const cot = ts.map((c) => `[${c.name}]`);
+  const viewCot = (await docCot(TABLE)).map((c) => `[${c.name}]`).join(",");
+  const coTrigger = (await pool.request().query(`
+    SELECT COUNT(*) AS n FROM sys.triggers WHERE parent_id = OBJECT_ID('${TABLE}')
+      AND name IN ('tr_${TABLE}_sua', 'tr_${TABLE}_xoa')`)).recordset[0].n === 2;
+  if (viewCot !== cot.join(",") || !coTrigger) {
+    const set = khac.map((c) => `t.[${c.name}] = i.[${c.name}]`).join(", ");
+    await pool.request().query(`IF OBJECT_ID('${TABLE}', 'V') IS NOT NULL DROP VIEW ${TABLE};`);
+    await pool.request().query(`CREATE VIEW ${TABLE} AS
+      SELECT ${cot.join(", ")} FROM ${TS_TABLE}
+      UNION ALL
+      SELECT ${cot.join(", ")} FROM ${DT_TABLE};`);
+    await pool.request().query(`CREATE TRIGGER tr_${TABLE}_sua ON ${TABLE} INSTEAD OF UPDATE AS
+      BEGIN
+        SET NOCOUNT ON;
+        UPDATE t SET ${set} FROM ${TS_TABLE} t JOIN inserted i ON i.id = t.id;
+        UPDATE t SET ${set} FROM ${DT_TABLE} t JOIN inserted i ON i.id = t.id;
+      END`);
+    await pool.request().query(`CREATE TRIGGER tr_${TABLE}_xoa ON ${TABLE} INSTEAD OF DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        DELETE t FROM ${TS_TABLE} t JOIN deleted d ON d.id = t.id;
+        DELETE t FROM ${DT_TABLE} t JOIN deleted d ON d.id = t.id;
+      END`);
+    console.log(`[tiepSinh] Tạo VIEW ${TABLE} gộp ${TS_TABLE} + ${DT_TABLE} (${cot.length} cột)`);
+  }
+
+  // Hồ sơ nhập DS hàng loạt trước khi tách bảng -> chuyển sang bảng Đào tạo (giữ id: phiếu thu, lịch sử, đợt KT vẫn khớp)
+  const r = await pool.request().query(`
+    IF EXISTS (SELECT 1 FROM ${TS_TABLE} WHERE nhap_vao_khoa = 1)
+    BEGIN
+      SET XACT_ABORT ON;
+      BEGIN TRAN;
+        SET IDENTITY_INSERT ${DT_TABLE} ON;
+        INSERT INTO ${DT_TABLE} (${cot.join(", ")}) SELECT ${cot.join(", ")} FROM ${TS_TABLE} WHERE nhap_vao_khoa = 1;
+        SET IDENTITY_INSERT ${DT_TABLE} OFF;
+        DELETE FROM ${TS_TABLE} WHERE nhap_vao_khoa = 1;
+        SELECT @@ROWCOUNT AS n;
+      COMMIT;
+    END
+    IF IDENT_CURRENT('${DT_TABLE}') < ${DT_ID_BAT_DAU} DBCC CHECKIDENT ('${DT_TABLE}', RESEED, ${DT_ID_BAT_DAU - 1}) WITH NO_INFOMSGS;`);
+  const daChuyen = r.recordset?.[0]?.n;
+  if (daChuyen) console.log(`[tiepSinh] Chuyển ${daChuyen} hồ sơ nhập DS hàng loạt sang bảng ${DT_TABLE}`);
 }
 
 /**
@@ -270,9 +373,9 @@ function ensureTables() {
 async function doiMaHoSoCu(pool) {
   const cu = await pool.request().query(`
     SELECT id, ma_ho_so, CONVERT(varchar(19), COALESCE(thoi_gian_khai, created_at), 120) AS tg
-    FROM ${TABLE} WHERE ma_ho_so IS NULL OR ma_ho_so NOT LIKE 'TS-%' ORDER BY COALESCE(thoi_gian_khai, created_at), id`);
+    FROM ${TS_TABLE} WHERE ma_ho_so IS NULL OR ma_ho_so NOT LIKE 'TS-%' ORDER BY COALESCE(thoi_gian_khai, created_at), id`);
   if (!cu.recordset.length) return;
-  const daCo = new Set((await pool.request().query(`SELECT ma_ho_so FROM ${TABLE} WHERE ma_ho_so LIKE 'TS-%'`)).recordset.map((x) => x.ma_ho_so));
+  const daCo = new Set((await pool.request().query(`SELECT ma_ho_so FROM ${TS_TABLE} WHERE ma_ho_so LIKE 'TS-%'`)).recordset.map((x) => x.ma_ho_so));
   for (const hs of cu.recordset) {
     const t = new Date(`${hs.tg.replace(" ", "T")}Z`); // coi như UTC để cộng giây, định dạng lại y nguyên
     let ma;
@@ -284,7 +387,7 @@ async function doiMaHoSoCu(pool) {
     }
     daCo.add(ma);
     await pool.request().input("id", mssql.Int, hs.id).input("ma", mssql.VarChar(30), ma).input("cu", mssql.VarChar(30), hs.ma_ho_so)
-      .query(`UPDATE ${TABLE} SET ma_ho_so = @ma, ma_ho_so_cu = ISNULL(ma_ho_so_cu, @cu) WHERE id = @id`);
+      .query(`UPDATE ${TS_TABLE} SET ma_ho_so = @ma, ma_ho_so_cu = ISNULL(ma_ho_so_cu, @cu) WHERE id = @id`);
   }
   console.log(`[tiepSinh] đổi ${cu.recordset.length} mã hồ sơ sang định dạng TS-yyMMddHHmmss`);
 }
@@ -452,7 +555,7 @@ async function kiemTraDaBoSung(pool, id, nguoi) {
   await addLog(pool, id, "mo_lai", "Đã bổ sung đủ thông tin", nguoi);
 }
 
-const SELECT_COLUMNS = `
+const selectCols = (bang = TABLE) => `
   id, ma_ho_so, so_thu_tu, ho_ten,
   CONVERT(varchar(10), ngay_sinh, 23) AS ngay_sinh,
   gioi_tinh, cccd, cmnd_cu,
@@ -476,8 +579,8 @@ const SELECT_COLUMNS = `
   CONVERT(varchar(19), khai_giang_at, 120) AS khai_giang_at,
   chiet_khau, chiet_khau_phong, chiet_khau_nguoi, CONVERT(varchar(19), chiet_khau_at, 120) AS chiet_khau_at,
   -- hồ sơ khác cùng số CCCD (cảnh báo trùng)
-  (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = ${TABLE}.cccd AND x.id <> ${TABLE}.id AND ${TABLE}.cccd <> '') AS so_trung_cccd,
-  (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = ${TABLE}.cccd AND x.id <> ${TABLE}.id AND ${TABLE}.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
+  (SELECT COUNT(*) FROM ${bang} x WITH (NOLOCK) WHERE x.cccd = hs.cccd AND x.id <> hs.id AND hs.cccd <> '') AS so_trung_cccd,
+  (SELECT TOP 1 x.ma_ho_so FROM ${bang} x WITH (NOLOCK) WHERE x.cccd = hs.cccd AND x.id <> hs.id AND hs.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
 async function addLog(pool, hoSoId, hanhDong, noiDung, nguoi) {
   await pool
@@ -528,7 +631,7 @@ async function getById(id, { withAnh = false } = {}) {
   const r = await pool
     .request()
     .input("id", mssql.Int, Number(id))
-    .query(`SELECT ${SELECT_COLUMNS}${withAnh ? ", anh_chan_dung" : ""} FROM ${TABLE} WHERE id = @id`);
+    .query(`SELECT ${selectCols()}${withAnh ? ", anh_chan_dung" : ""} FROM ${TABLE} hs WHERE id = @id`);
   const row = r.recordset[0] || null;
   if (row && withAnh) row.anh_chan_dung = await docAnh(row.anh_chan_dung);
   if (row) row.kt_thu_at = await layThoiGianThu(pool, row);
@@ -607,8 +710,8 @@ async function list(query = {}) {
   req.input("offset", mssql.Int, (page - 1) * limit).input("limit", mssql.Int, limit);
 
   const r = await req.query(`
-    SELECT COUNT(*) AS total FROM ${TABLE} WITH (NOLOCK) ${whereSql};
-    SELECT ${SELECT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) ${whereSql}
+    SELECT COUNT(*) AS total FROM ${TS_TABLE} WITH (NOLOCK) ${whereSql};
+    SELECT ${selectCols(TS_TABLE)} FROM ${TS_TABLE} hs WITH (NOLOCK) ${whereSql}
     ORDER BY thoi_gian_khai DESC, id DESC
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
   `);
@@ -663,7 +766,7 @@ async function thongKe(query = {}) {
         SUM(CASE WHEN duyet_at >= @p0 AND duyet_at < @k0 THEN 1 ELSE 0 END) AS ky_da_duyet_truoc,
         (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE xoa_at >= @k0 AND xoa_at < @d1) AS ky_da_xoa,
         (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE xoa_at >= @p0 AND xoa_at < @k0) AS ky_da_xoa_truoc
-      FROM ${TABLE} WITH (NOLOCK);
+      FROM ${TS_TABLE} WITH (NOLOCK);
 
       -- 1: biểu đồ theo ngày
       ;WITH days AS (
@@ -671,8 +774,8 @@ async function thongKe(query = {}) {
         UNION ALL SELECT DATEADD(day, 1, ngay) FROM days WHERE ngay < @d
       )
       SELECT CONVERT(varchar(10), days.ngay, 23) AS ngay,
-        (SELECT COUNT(*) FROM ${TABLE} WITH (NOLOCK) WHERE CAST(thoi_gian_khai AS DATE) = days.ngay) AS tong,
-        (SELECT COUNT(*) FROM ${TABLE} WITH (NOLOCK) WHERE CAST(duyet_at AS DATE) = days.ngay) AS da_xu_ly,
+        (SELECT COUNT(*) FROM ${TS_TABLE} WITH (NOLOCK) WHERE CAST(thoi_gian_khai AS DATE) = days.ngay) AS tong,
+        (SELECT COUNT(*) FROM ${TS_TABLE} WITH (NOLOCK) WHERE CAST(duyet_at AS DATE) = days.ngay) AS da_xu_ly,
         (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE CAST(xoa_at AS DATE) = days.ngay) AS da_xoa
       FROM days OPTION (MAXRECURSION 100);
 
@@ -683,7 +786,7 @@ async function thongKe(query = {}) {
         SUM(CASE WHEN trang_thai = 'can_bo_sung' OR (trang_thai IN ('da_duyet','da_in') AND can_bo_sung_sau = 1) THEN 1 ELSE 0 END) AS can_bo_sung,
         SUM(CASE WHEN trang_thai = 'cho_duyet' THEN 1 ELSE 0 END) AS cho_duyet,
         SUM(CASE WHEN trang_thai NOT IN ('da_duyet','da_in','can_bo_sung','cho_duyet') THEN 1 ELSE 0 END) AS khac
-      FROM ${TABLE} WITH (NOLOCK)
+      FROM ${TS_TABLE} WITH (NOLOCK)
       WHERE thoi_gian_khai >= @k0 AND thoi_gian_khai < @d1;
 
       -- 3: hàng đợi chờ duyệt (theo thời gian nộp)
@@ -693,7 +796,7 @@ async function thongKe(query = {}) {
           CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai,
           DATEDIFF(second, thoi_gian_khai, GETDATE()) AS cho_giay,
           ROW_NUMBER() OVER (PARTITION BY an_hang_doi ORDER BY thoi_gian_khai ASC, id ASC) AS rn
-        FROM ${TABLE} WITH (NOLOCK)
+        FROM ${TS_TABLE} WITH (NOLOCK)
         WHERE trang_thai = 'cho_duyet'
       ) q WHERE rn <= 30
       ORDER BY an_hang_doi ASC, thoi_gian_khai ASC, id ASC;
@@ -718,7 +821,8 @@ async function thongKe(query = {}) {
 }
 
 // ─── Ghi dữ liệu ─────────────────────────────────────
-async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = null, nguoi = null }) {
+async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = null, nguoi = null, bang = TS_TABLE }) {
+  const tienTo = bang === DT_TABLE ? "DT-" : "TS-"; // mã hồ sơ: TS-... (Tiếp sinh) / DT-... (Đào tạo)
   if (!data.dau_moi) data = { ...data, dau_moi: DAU_MOI_MAC_DINH };
   const req = pool.request();
   const cols = [];
@@ -744,23 +848,24 @@ async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = n
 
   const r = await req.query(`
     DECLARE @new TABLE (id INT);
-    INSERT INTO ${TABLE} (${cols.join(", ")}) OUTPUT INSERTED.id INTO @new VALUES (${vals.join(", ")});
+    INSERT INTO ${bang} (${cols.join(", ")}) OUTPUT INSERTED.id INTO @new VALUES (${vals.join(", ")});
     DECLARE @id INT = (SELECT TOP 1 id FROM @new);
-    DECLARE @ngay DATE = (SELECT CAST(thoi_gian_khai AS DATE) FROM ${TABLE} WHERE id = @id);
+    DECLARE @ngay DATE = (SELECT CAST(thoi_gian_khai AS DATE) FROM ${bang} WHERE id = @id);
     -- số lớn nhất trong ngày + 1 (không dùng COUNT: xoá hồ sơ sẽ làm trùng mã)
     DECLARE @stt INT = (
-      SELECT COALESCE(MAX(so_thu_tu), 0) + 1 FROM ${TABLE} WITH (UPDLOCK, HOLDLOCK)
+      SELECT COALESCE(MAX(so_thu_tu), 0) + 1 FROM ${bang} WITH (UPDLOCK, HOLDLOCK)
       WHERE thoi_gian_khai >= @ngay AND thoi_gian_khai < DATEADD(day, 1, @ngay) AND id <> @id
     );
     -- Mã hồ sơ: TS- + yyMMddHHmmss theo thời gian khai; trùng giây -> giây kế tiếp còn trống
-    DECLARE @t DATETIME = (SELECT thoi_gian_khai FROM ${TABLE} WHERE id = @id);
-    DECLARE @ma VARCHAR(30) = CONCAT('TS-', FORMAT(@t, 'yyMMddHHmmss'));
-    WHILE EXISTS (SELECT 1 FROM ${TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ho_so = @ma AND id <> @id)
+    DECLARE @t DATETIME = (SELECT thoi_gian_khai FROM ${bang} WHERE id = @id);
+    DECLARE @ma VARCHAR(30) = CONCAT('${tienTo}', FORMAT(@t, 'yyMMddHHmmss'));
+    WHILE EXISTS (SELECT 1 FROM ${TS_TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ho_so = @ma AND id <> @id)
+       OR EXISTS (SELECT 1 FROM ${DT_TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ho_so = @ma AND id <> @id)
     BEGIN
       SET @t = DATEADD(second, 1, @t);
-      SET @ma = CONCAT('TS-', FORMAT(@t, 'yyMMddHHmmss'));
+      SET @ma = CONCAT('${tienTo}', FORMAT(@t, 'yyMMddHHmmss'));
     END
-    UPDATE ${TABLE} SET so_thu_tu = @stt, ma_ho_so = @ma WHERE id = @id;
+    UPDATE ${bang} SET so_thu_tu = @stt, ma_ho_so = @ma WHERE id = @id;
     SELECT @id AS id;
   `);
   return r.recordset[0].id;
@@ -788,12 +893,12 @@ async function updateFields(pool, id, data, { onlyEmpty = false } = {}) {
   return true;
 }
 
-async function findOpenByCccd(pool, cccd) {
+async function findOpenByCccd(pool, cccd, bang = TS_TABLE) {
   if (!cccd) return null;
   const r = await pool
     .request()
     .input("cccd", mssql.VarChar(20), cccd)
-    .query(`SELECT TOP 1 id, trang_thai FROM ${TABLE} WHERE cccd = @cccd ORDER BY id DESC`);
+    .query(`SELECT TOP 1 id, trang_thai FROM ${bang} WHERE cccd = @cccd ORDER BY id DESC`);
   return r.recordset[0] || null;
 }
 
@@ -810,7 +915,9 @@ async function create(body = {}, nguoi = null) {
   if (!data.khoa_hoc) data.khoa_hoc = khoaHocMacDinh(data.hang);
   if (!data.dau_moi) data.dau_moi = DAU_MOI_MAC_DINH;
   await ghiNhoDauMoi(pool, data.dau_moi);
-  const existing = await findOpenByCccd(pool, data.cccd);
+  // Tiếp sinh / Đào tạo tách bảng: chỉ gộp với hồ sơ cùng bên
+  const bang = body.vao_khoa ? DT_TABLE : TS_TABLE;
+  const existing = await findOpenByCccd(pool, data.cccd, bang);
   if (existing) {
     await updateFields(pool, existing.id, data);
     if (body.da_doi_chieu_cccd) {
@@ -822,7 +929,7 @@ async function create(body = {}, nguoi = null) {
     return { ...(await getById(existing.id, { withAnh: true })), da_ton_tai: true };
   }
 
-  const id = await insertHoSo(pool, data, { nguon: body.nguon === "may_tinh" ? "may_tinh" : "cccd", nguoi });
+  const id = await insertHoSo(pool, data, { nguon: body.nguon === "may_tinh" ? "may_tinh" : "cccd", nguoi, bang });
   if (body.da_doi_chieu_cccd) {
     await pool.request().input("id", mssql.Int, id)
       .query(`UPDATE ${TABLE} SET da_doi_chieu_cccd = 1 WHERE id = @id`);
@@ -1351,7 +1458,7 @@ async function danhSachNopKeToan(query = {}) {
     AND ((bo_hoc_at >= CONVERT(date, @tu, 23) AND bo_hoc_at < DATEADD(day, 1, CONVERT(date, @den, 23)))${ids.length ? ` OR id IN (${ids.join(",")})` : ""}))`;
   const where = [`((nop_kt_at IS NULL AND (${daDuyetTrongKy}${chonTay})) OR ${boHocCho})`];
   const [r, cfg] = await Promise.all([
-    req.query(`SELECT ${NOP_KT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE ${where.join(" AND ")} ORDER BY CASE WHEN duyet_at IS NULL THEN 1 ELSE 0 END, duyet_at, id`),
+    req.query(`SELECT ${NOP_KT_COLUMNS} FROM ${TS_TABLE} WITH (NOLOCK) WHERE ${where.join(" AND ")} ORDER BY CASE WHEN duyet_at IS NULL THEN 1 ELSE 0 END, duyet_at, id`),
     getCauHinh(),
   ]);
   const data = r.recordset.map((hs) => rowGuiKt(hs, cfg));
@@ -1378,7 +1485,7 @@ async function nopKeToan(body = {}, nguoi, opts = {}) {
   const pool = await connectSQL();
   const cfg = await getCauHinh();
 
-  const r = await pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_at FROM ${TABLE} WHERE id IN (${ids.join(",")})`);
+  const r = await pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_at FROM ${daoTao ? DT_TABLE : TS_TABLE} WHERE id IN (${ids.join(",")})`);
   const byId = new Map(r.recordset.map((x) => [x.id, x]));
   let boQua = 0;
   if (daoTao) {
@@ -1654,12 +1761,12 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
       let existing = null;
       if (nguon_ref) {
         const r = await pool.request().input("ref", mssql.NVarChar(100), nguon_ref)
-          .query(`SELECT TOP 1 id, trang_thai FROM ${TABLE} WHERE nguon = 'google_sheet' AND nguon_ref = @ref ORDER BY id DESC`);
+          .query(`SELECT TOP 1 id, trang_thai FROM ${TS_TABLE} WHERE nguon = 'google_sheet' AND nguon_ref = @ref ORDER BY id DESC`);
         existing = r.recordset[0] || null;
       }
       if (!existing && data.cccd) {
         const r = await pool.request().input("cccd", mssql.VarChar(20), data.cccd).input("tgk", mssql.VarChar(19), thoi_gian_khai || null)
-          .query(`SELECT TOP 1 id, trang_thai FROM ${TABLE}
+          .query(`SELECT TOP 1 id, trang_thai FROM ${TS_TABLE}
                   WHERE cccd = @cccd AND (@tgk IS NULL OR created_at >= CONVERT(datetime, @tgk, 120)) ORDER BY id DESC`);
         existing = r.recordset[0] || null;
       }
@@ -1668,7 +1775,7 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
         // Lần nhập trước không đọc được cột đầu mối -> hồ sơ đang mang đầu mối mặc định "TT": sửa theo tên HV đã khai
         if (data.dau_moi && data.dau_moi !== DAU_MOI_MAC_DINH) {
           const sua = await pool.request().input("id", mssql.Int, existing.id).input("dm", mssql.NVarChar(255), data.dau_moi)
-            .query(`UPDATE ${TABLE} SET dau_moi = @dm, updated_at = GETDATE()
+            .query(`UPDATE ${TS_TABLE} SET dau_moi = @dm, updated_at = GETDATE()
                     WHERE id = @id AND (dau_moi IS NULL OR LTRIM(RTRIM(dau_moi)) IN ('', N'${DAU_MOI_MAC_DINH}'))`);
           if (sua.rowsAffected[0]) {
             await ghiNhoDauMoi(pool, data.dau_moi);
@@ -1704,7 +1811,7 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
         }
       }
       // Lượt đăng ký mới nhưng CCCD đã có hồ sơ khác (vd học lại / học thêm hạng) -> vẫn nhập, gắn cảnh báo trùng
-      const trung = await findOpenByCccd(pool, data.cccd);
+      const trung = await findOpenByCccd(pool, data.cccd, TS_TABLE);
       const id = await insertHoSo(pool, data, {
         nguon: "google_sheet",
         nguonRef: nguon_ref,
@@ -1848,5 +1955,5 @@ module.exports = {
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { ensureTables, TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate },
+  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate },
 };

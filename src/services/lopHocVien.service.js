@@ -27,10 +27,7 @@ function ensureTables() {
   if (_init) return _init;
   _init = (async () => {
     await ensureXepLop();
-    const pool = await connectSQL();
-    await pool.request().query(`
-      IF COL_LENGTH('${TABLE}', 'sat_hach_at') IS NULL ALTER TABLE ${TABLE} ADD sat_hach_at DATETIME NULL;
-      IF COL_LENGTH('${TABLE}', 'hoan_thanh_at') IS NULL ALTER TABLE ${TABLE} ADD hoan_thanh_at DATETIME NULL;`);
+    // cột sat_hach_at / hoan_thanh_at: thêm ở tiepSinh.service (bảng gốc + VIEW gộp)
   })().catch((e) => {
     _init = null;
     throw e;
@@ -150,8 +147,10 @@ async function capNhatDaoTao(lopId, ids, trangThai, nguoi) {
   if (!set) throw httpError(400, "Trạng thái đào tạo không hợp lệ");
   await trongGiaoDich(async (tx, log) => {
     const q = new mssql.Request(tx).input("lop", mssql.Int, Number(lopId));
-    const r = await q.query(`UPDATE ${TABLE} SET ${set[0]} OUTPUT INSERTED.id
-      WHERE lop_id = @lop AND bo_hoc_at IS NULL AND id IN (${inList(q, list)})`);
+    const r = await q.query(`DECLARE @o TABLE (id INT);
+      UPDATE ${TABLE} SET ${set[0]} OUTPUT INSERTED.id INTO @o
+      WHERE lop_id = @lop AND bo_hoc_at IS NULL AND id IN (${inList(q, list)});
+      SELECT id FROM @o;`);
     for (const { id } of r.recordset) await log(id, "dao_tao", set[1], nguoi);
   });
   return hocVienLop(lopId);

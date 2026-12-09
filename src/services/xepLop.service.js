@@ -50,10 +50,7 @@ function ensureTables() {
           nguoi_vao_khoa NVARCHAR(255) NULL
         );
       END
-      IF COL_LENGTH('${TABLE}', 'lop_id') IS NULL ALTER TABLE ${TABLE} ADD lop_id INT NULL;
-      IF COL_LENGTH('${TABLE}', 'xep_lop_at') IS NULL ALTER TABLE ${TABLE} ADD xep_lop_at DATETIME NULL;
-      -- Nhóm giáo viên – xe trong lớp (màn tiến độ đào tạo)
-      IF COL_LENGTH('${TABLE}', 'nhom_id') IS NULL ALTER TABLE ${TABLE} ADD nhom_id INT NULL;
+      -- Cột lop_id / xep_lop_at / nhom_id / thoi_gian_kham của hồ sơ: thêm ở tiepSinh.service (bảng gốc + VIEW gộp)
       -- Nhóm GV – xe của lớp (Vào khóa ô tô / tiến độ đào tạo): xe = xe tập lái chính, xe_b1 = xe số tự động đi kèm (hạng B2, C1)
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${NHOM_TABLE}')
       BEGIN
@@ -68,8 +65,6 @@ function ensureTables() {
         CREATE INDEX IX_${NHOM_TABLE}_lop ON ${NHOM_TABLE}(lop_id);
       END
       IF COL_LENGTH('${NHOM_TABLE}', 'xe_b1') IS NULL ALTER TABLE ${NHOM_TABLE} ADD xe_b1 NVARCHAR(50) NULL;
-      -- Thời gian khám sức khoẻ (có giờ) — nhập lúc quét QR xếp lớp
-      IF COL_LENGTH('${TABLE}', 'thoi_gian_kham') IS NULL ALTER TABLE ${TABLE} ADD thoi_gian_kham DATETIME NULL;
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'dien_thoai') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD dien_thoai VARCHAR(20) NULL;
       -- Quản lý đầu mối: mã ĐMxxx, NV phụ trách, ghi chú, hạn thu dự kiến
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'ma') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD ma NVARCHAR(20) NULL;
@@ -92,11 +87,9 @@ function ensureTables() {
       IF COL_LENGTH('${LOP_TABLE}', 'nguoi_khai_giang') IS NULL ALTER TABLE ${LOP_TABLE} ADD nguoi_khai_giang NVARCHAR(255) NULL;
     `);
     await pool.request().query(`
-      UPDATE h SET khai_giang_at = l.khai_giang_at
-      FROM ${TABLE} h JOIN ${LOP_TABLE} l ON l.id = h.lop_id
-      WHERE l.khai_giang_at IS NOT NULL AND h.khai_giang_at IS NULL;
-      IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_${TABLE}_lop_id')
-        CREATE INDEX IX_${TABLE}_lop_id ON ${TABLE}(lop_id);
+      -- (VIEW gộp có trigger: không UPDATE kèm JOIN -> dùng truy vấn con)
+      UPDATE ${TABLE} SET khai_giang_at = (SELECT l.khai_giang_at FROM ${LOP_TABLE} l WHERE l.id = lop_id)
+      WHERE khai_giang_at IS NULL AND lop_id IN (SELECT id FROM ${LOP_TABLE} WHERE khai_giang_at IS NOT NULL);
     `);
   })().catch((err) => {
     _initPromise = null;
@@ -556,8 +549,10 @@ async function doiDauMoi(body = {}, nguoi = null) {
     list.forEach((v, i) => u.input(`i${i}`, mssql.Int, v));
     const r = await u.query(`
       IF NOT EXISTS (SELECT 1 FROM ${DAU_MOI_TABLE} WHERE ten = @ten) INSERT INTO ${DAU_MOI_TABLE} (ten, so_lan) VALUES (@ten, 0);
-      UPDATE ${TABLE} SET dau_moi = @ten OUTPUT INSERTED.id, DELETED.dau_moi AS cu
-      WHERE id IN (${list.map((_, i) => `@i${i}`).join(",")}) AND ISNULL(dau_moi, '') <> @ten;`);
+      DECLARE @o TABLE (id INT, cu NVARCHAR(255));
+      UPDATE ${TABLE} SET dau_moi = @ten OUTPUT INSERTED.id, DELETED.dau_moi INTO @o
+      WHERE id IN (${list.map((_, i) => `@i${i}`).join(",")}) AND ISNULL(dau_moi, '') <> @ten;
+      SELECT id, cu FROM @o;`);
     for (const x of r.recordset) await log(x.id, "doi_dau_moi", `Đổi đầu mối: ${x.cu || "—"} → ${ten}`, nguoi);
   });
   return { so_hv: list.length, dau_moi: ten };
@@ -605,7 +600,9 @@ async function vaoKhoa(id, nguoi = null) {
     const req = new mssql.Request(tx).input("id", mssql.Int, lop.id).input("nguoi", mssql.NVarChar(255), nguoi);
     const r = await req.query(`
       UPDATE ${LOP_TABLE} SET trang_thai = '${TT_LOP.VAO_KHOA}', vao_khoa_at = GETDATE(), nguoi_vao_khoa = @nguoi WHERE id = @id;
-      UPDATE ${TABLE} SET da_vao_khoa = 1 OUTPUT INSERTED.id WHERE lop_id = @id;`);
+      DECLARE @o TABLE (id INT);
+      UPDATE ${TABLE} SET da_vao_khoa = 1 OUTPUT INSERTED.id INTO @o WHERE lop_id = @id;
+      SELECT id FROM @o;`);
     for (const { id: hvId } of r.recordset) await log(hvId, "vao_khoa", `Vào khoá ${lop.hang} - ${lop.khoa}`, nguoi);
   });
   return chiTietLop(lop.id);
@@ -745,7 +742,9 @@ async function khaiGiang(id, nguoi = null) {
       UPDATE ${LOP_TABLE} SET khai_giang_at = GETDATE(), nguoi_khai_giang = @nguoi,
         trang_thai = '${TT_LOP.VAO_KHOA}', vao_khoa_at = ISNULL(vao_khoa_at, GETDATE()), nguoi_vao_khoa = ISNULL(nguoi_vao_khoa, @nguoi)
       WHERE id = @id;
-      UPDATE ${TABLE} SET da_vao_khoa = 1, khai_giang_at = GETDATE() OUTPUT INSERTED.id WHERE lop_id = @id;`);
+      DECLARE @o TABLE (id INT);
+      UPDATE ${TABLE} SET da_vao_khoa = 1, khai_giang_at = GETDATE() OUTPUT INSERTED.id INTO @o WHERE lop_id = @id;
+      SELECT id FROM @o;`);
     for (const { id: hvId } of r.recordset) await log(hvId, "khai_giang", `Khai giảng lớp ${lop.hang} - ${lop.khoa}`, nguoi);
   });
   return rowKhaiGiang(await layLop(pool, lop.id));

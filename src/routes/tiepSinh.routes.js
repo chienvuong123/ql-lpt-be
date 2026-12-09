@@ -47,6 +47,15 @@ router.post("/xep-lop/lop/:id/quet", c.xlQuet);
 router.post("/xep-lop/lop/:id/bo", c.xlBo);
 router.post("/xep-lop/lop/:id/vao-khoa", c.xlVaoKhoa);
 router.post("/xep-lop/gui-ke-toan", c.xlGuiKeToan);
+// Danh sách giáo viên — file XML DSGV của Sở (~75MB, có ảnh chân dung)
+const uploadXmlGv = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 200 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => (/\.xml$/i.test(file.originalname) ? cb(null, true) : cb(new Error("Chỉ chấp nhận file XML (.xml)"))),
+}).single("file");
+router.get("/giao-vien", c.gvDanhSach);
+router.post("/giao-vien/nhap-xml", uploadXmlGv, c.gvNhapXml);
+router.get("/giao-vien/:id/anh", c.gvAnh);
 router.get("/xep-lop/oto/xe", c.otoXe);
 router.get("/xep-lop/oto/giao-vien", c.otoGiaoVien);
 router.put("/xep-lop/oto/giao-vien", c.otoLuuGiaoVien);

@@ -6,6 +6,7 @@ const xepLop = require("../services/xepLop.service");
 const lopHocVien = require("../services/lopHocVien.service");
 const xepLopOto = require("../services/xepLopOto.service");
 const tienDo = require("../services/tienDoLop.service");
+const giaoVien = require("../services/giaoVien.service");
 const responseHelper = require("../helpers/response.helper");
 const jwt = require("jsonwebtoken");
 
@@ -142,6 +143,19 @@ module.exports = {
   tdTuDong: wrap((req) => tienDo.tuDongGhep(req.params.id), "Đã ghép đề xuất"),
   tdUngVien: wrap((req) => tienDo.ungVien(req.params.id, req.query), "OK"),
   tdDieuChinhHv: wrap((req) => tienDo.dieuChinhHocVien(req.params.id, req.body, nguoiThaoTac(req)), "Đã cập nhật học viên"),
+  // Danh sách giáo viên (nhập XML của Sở)
+  gvDanhSach: wrap((req) => giaoVien.danhSach(req.query), "Lấy danh sách giáo viên thành công"),
+  gvNhapXml: wrap((req) => giaoVien.nhapXml(req.file, nguoiThaoTac(req)), "Đã nhập danh sách giáo viên"),
+  gvAnh: async (req, res, next) => {
+    try {
+      const buf = await giaoVien.anh(req.params.id);
+      if (!buf) return res.status(404).end();
+      res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=86400" });
+      return res.send(buf);
+    } catch (err) {
+      return next(err);
+    }
+  },
   tdXacThuc: wrap((req) => tienDo.xacThuc(req.params.id, nguoiThaoTac(req), !!req.body?.huy), "Đã cập nhật xác thực"),
   ocrCccd: wrap((req) => ocr.docAnhCccd(req.files || []), "Đã đọc ảnh CCCD"),
   thongKe: wrap((req) => service.thongKe(req.query), "Lấy thống kê thành công"),
