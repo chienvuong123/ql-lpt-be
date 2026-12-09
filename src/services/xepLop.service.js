@@ -18,6 +18,13 @@ const LOP_TABLE = "lop_hoc_du_kien";
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const DAU_MOI_TABLE = "tiep_sinh_dau_moi";
 const TT_LOP = { DU_KIEN: "du_kien", VAO_KHOA: "da_vao_khoa" };
+const NHOM_TABLE = "lop_nhom_gv_xe";
+// Hạng ô tô (màn "Vào khóa ô tô" tách riêng); còn lại là mô tô (A1, A, A.02...)
+const HANG_O_TO = ["B", "B1", "B2", "C", "C1"];
+const HANG_O_TO_SQL = HANG_O_TO.map((h) => `'${h}'`).join(",");
+const laHangOTo = (hang) => HANG_O_TO.includes(String(hang || "").toUpperCase());
+/** Điều kiện SQL theo loại: "oto" | "moto" | khác = tất cả */
+const locLoai = (loai, cot) => (loai === "oto" ? `${cot} IN (${HANG_O_TO_SQL})` : loai === "moto" ? `ISNULL(${cot}, '') NOT IN (${HANG_O_TO_SQL})` : "1 = 1");
 
 let _initPromise = null;
 function ensureTables() {
@@ -47,6 +54,20 @@ function ensureTables() {
       IF COL_LENGTH('${TABLE}', 'xep_lop_at') IS NULL ALTER TABLE ${TABLE} ADD xep_lop_at DATETIME NULL;
       -- Nhóm giáo viên – xe trong lớp (màn tiến độ đào tạo)
       IF COL_LENGTH('${TABLE}', 'nhom_id') IS NULL ALTER TABLE ${TABLE} ADD nhom_id INT NULL;
+      -- Nhóm GV – xe của lớp (Vào khóa ô tô / tiến độ đào tạo): xe = xe tập lái chính, xe_b1 = xe số tự động đi kèm (hạng B2, C1)
+      IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${NHOM_TABLE}')
+      BEGIN
+        CREATE TABLE ${NHOM_TABLE} (
+          id INT IDENTITY(1,1) PRIMARY KEY,
+          lop_id INT NOT NULL,
+          stt INT NOT NULL,
+          giao_vien NVARCHAR(255) NULL,
+          xe NVARCHAR(50) NULL,
+          created_at DATETIME NOT NULL DEFAULT GETDATE()
+        );
+        CREATE INDEX IX_${NHOM_TABLE}_lop ON ${NHOM_TABLE}(lop_id);
+      END
+      IF COL_LENGTH('${NHOM_TABLE}', 'xe_b1') IS NULL ALTER TABLE ${NHOM_TABLE} ADD xe_b1 NVARCHAR(50) NULL;
       -- Thời gian khám sức khoẻ (có giờ) — nhập lúc quét QR xếp lớp
       IF COL_LENGTH('${TABLE}', 'thoi_gian_kham') IS NULL ALTER TABLE ${TABLE} ADD thoi_gian_kham DATETIME NULL;
       IF COL_LENGTH('${DAU_MOI_TABLE}', 'dien_thoai') IS NULL ALTER TABLE ${DAU_MOI_TABLE} ADD dien_thoai VARCHAR(20) NULL;
@@ -138,6 +159,7 @@ async function danhSachLop(query = {}) {
     req.input("tt", mssql.VarChar(20), tt);
     where.push("l.trang_thai = @tt");
   }
+  if (query.loai) where.push(locLoai(query.loai, "l.hang"));
   const r = await req.query(`SELECT ${LOP_COLUMNS} FROM ${LOP_TABLE} l
     ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
     ORDER BY CASE WHEN l.trang_thai = '${TT_LOP.DU_KIEN}' THEN 0 ELSE 1 END, l.ngay_khai_giang, l.id`);
@@ -216,7 +238,9 @@ async function duDieuKien(query = {}) {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
   const limit = Math.min(500, Math.max(1, parseInt(query.limit, 10) || 10));
   const req = pool.request();
-  const where = [DU_DIEU_KIEN, "h.lop_id IS NULL"];
+  const loai = locLoai(query.loai, HANG_HV);
+  const loaiLop = locLoai(query.loai, "hang");
+  const where = [DU_DIEU_KIEN, "h.lop_id IS NULL", loai];
   if (chuoi(query.search)) {
     req.input("q", mssql.NVarChar(255), `%${chuoi(query.search)}%`);
     where.push("(h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.ma_ho_so_cu LIKE @q OR h.dien_thoai LIKE @q)");
@@ -240,15 +264,15 @@ async function duDieuKien(query = {}) {
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
 
     -- Bộ lọc + số liệu nhanh (toàn bộ học viên đủ điều kiện, không theo bộ lọc)
-    SELECT DISTINCT h.dia_diem_hoc AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.dia_diem_hoc IS NOT NULL;
-    SELECT DISTINCT ${HANG_HV} AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.hang IS NOT NULL;
-    SELECT DISTINCT h.dau_moi AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND h.dau_moi IS NOT NULL;
+    SELECT DISTINCT h.dia_diem_hoc AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND ${loai} AND h.dia_diem_hoc IS NOT NULL;
+    SELECT DISTINCT ${HANG_HV} AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND ${loai} AND h.hang IS NOT NULL;
+    SELECT DISTINCT h.dau_moi AS v FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND ${loai} AND h.dau_moi IS NOT NULL;
     SELECT COUNT(*) AS tong,
         SUM(CASE WHEN h.lop_id IS NULL THEN 1 ELSE 0 END) AS chua_xep,
         SUM(CASE WHEN h.lop_id IS NOT NULL THEN 1 ELSE 0 END) AS da_vao_lop,
-        (SELECT COUNT(*) FROM ${LOP_TABLE} WHERE trang_thai = '${TT_LOP.VAO_KHOA}') AS lop_dang_hoc,
-        (SELECT COUNT(*) FROM ${LOP_TABLE} WHERE trang_thai = '${TT_LOP.DU_KIEN}') AS lop_du_kien
-      FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN};
+        (SELECT COUNT(*) FROM ${LOP_TABLE} WHERE trang_thai = '${TT_LOP.VAO_KHOA}' AND ${loaiLop}) AS lop_dang_hoc,
+        (SELECT COUNT(*) FROM ${LOP_TABLE} WHERE trang_thai = '${TT_LOP.DU_KIEN}' AND ${loaiLop}) AS lop_du_kien
+      FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${DU_DIEU_KIEN} AND ${loai};
   `);
   const ds = (i) => r.recordsets[i].map((x) => x.v).filter(Boolean).sort((a, b) => String(a).localeCompare(String(b), "vi"));
   const tk = r.recordsets[5][0] || {};
@@ -282,19 +306,25 @@ async function chiTietLop(id) {
   await ensureTables();
   const pool = await connectSQL();
   const lop = await layLop(pool, id);
-  const r = await pool.request().input("id", mssql.Int, lop.id)
-    .query(`SELECT ${HV_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE h.lop_id = @id ORDER BY h.xep_lop_at, h.id`);
-  return { lop, hoc_vien: r.recordset };
+  const r = await pool.request().input("id", mssql.Int, lop.id).query(`
+    SELECT ${HV_COLUMNS}, h.nhom_id, n.stt AS nhom_stt, n.giao_vien, n.xe, n.xe_b1
+    FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} LEFT JOIN ${NHOM_TABLE} n WITH (NOLOCK) ON n.id = h.nhom_id
+    WHERE h.lop_id = @id ORDER BY ISNULL(n.stt, 9999), h.xep_lop_at, h.id;
+
+    SELECT n.id, n.stt, n.giao_vien, n.xe, n.xe_b1, (SELECT COUNT(*) FROM ${TABLE} x WITH (NOLOCK) WHERE x.nhom_id = n.id) AS so_hv
+    FROM ${NHOM_TABLE} n WITH (NOLOCK) WHERE n.lop_id = @id ORDER BY n.stt;`);
+  return { lop, hoc_vien: r.recordsets[0], nhom: r.recordsets[1], o_to: laHangOTo(lop.hang) };
 }
 
-/** Thêm học viên vào lớp (chọn trong danh sách hoặc quét QR) */
-async function themVaoLop(id, ids = [], nguoi = null) {
+/** Thêm học viên vào lớp (chọn trong danh sách hoặc quét QR). Lớp ô tô chỉ thêm qua màn Vào khóa ô tô (opts.oto) */
+async function themVaoLop(id, ids = [], nguoi = null, opts = {}) {
   await ensureTables();
   const list = [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter(Boolean))];
   if (!list.length) throw httpError(400, "Chưa chọn học viên");
   const pool = await connectSQL();
   const lop = await layLop(pool, id);
   canDuKien(lop);
+  if (laHangOTo(lop.hang) && !opts.oto) throw httpError(400, `Lớp ${lop.hang} - ${lop.khoa} là lớp ô tô — xếp học viên theo giáo viên ở màn Vào khóa ô tô`);
 
   const req = pool.request();
   list.forEach((v, i) => req.input(`i${i}`, mssql.Int, v));
@@ -723,4 +753,4 @@ async function khaiGiang(id, nguoi = null) {
 
 module.exports = {
   danhSachKhaiGiang, taoLopKhaiGiang, suaKhaiGiang, khaiGiang, danhSachLop, taoLop, suaLop, xoaLop, duDieuKien, chiTietLop, themVaoLop, traCuu, danhSachDauMoi, chiTietDauMoi, luuDauMoi, doiDauMoi, boCtv, quetQr, boKhoiLop, vaoKhoa, LOG_TABLE,
-  _internal: { ensureTables, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, DU_DIEU_KIEN, HV_COLUMNS, TT_LOP, layLop, canDuKien, phaiThuTam, rowKhaiGiang, chuoi, httpError, trongGiaoDich } };
+  _internal: { ensureTables, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, DU_DIEU_KIEN, HV_COLUMNS, TT_LOP, NHOM_TABLE, HANG_O_TO, laHangOTo, layLop, canDuKien, phaiThuTam, rowKhaiGiang, chuoi, httpError, trongGiaoDich } };

@@ -19,7 +19,7 @@ const xepLop = require("./xepLop.service");
 const tiepSinh = require("./tiepSinh.service");
 const { ROOT: ANH_ROOT } = require("../helpers/anhTiepSinh.helper");
 
-const { ensureTables: ensureXepLop, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, HV_COLUMNS, TT_LOP, layLop, canDuKien, phaiThuTam, chuoi, httpError, trongGiaoDich } = xepLop._internal;
+const { ensureTables: ensureXepLop, LOP_TABLE, TABLE, PHIEU_TABLE, DA_THU_APPLY, HV_COLUMNS, TT_LOP, NHOM_TABLE, laHangOTo, layLop, canDuKien, phaiThuTam, chuoi, httpError, trongGiaoDich } = xepLop._internal;
 const { LOG_TABLE } = tiepSinh._internal;
 
 let _init = null;
@@ -217,6 +217,20 @@ async function xuatExcel(lopId, opts = {}) {
   const kemAnh = opts.kem_anh !== false;
   const thuMuc = !!opts.thu_muc;
   const tenLop = `${lop.hang} - ${lop.khoa}`;
+  // Lớp ô tô: thêm cột giáo viên / xe tập lái / xe BSTĐ + sheet phân công GV – xe
+  const oto = laHangOTo(lop.hang);
+  const pc = new Map();
+  let nhomOto = [];
+  if (oto) {
+    const pool = await connectSQL();
+    const x = await pool.request().input("id", mssql.Int, lop.id).query(`
+      SELECT h.id, n.giao_vien, n.xe, n.xe_b1 FROM ${TABLE} h WITH (NOLOCK) LEFT JOIN ${NHOM_TABLE} n WITH (NOLOCK) ON n.id = h.nhom_id WHERE h.lop_id = @id;
+      SELECT n.stt, n.giao_vien, n.xe, n.xe_b1, (SELECT COUNT(*) FROM ${TABLE} h WITH (NOLOCK) WHERE h.nhom_id = n.id) AS so_hv
+      FROM ${NHOM_TABLE} n WITH (NOLOCK) WHERE n.lop_id = @id ORDER BY n.stt;`);
+    x.recordsets[0].forEach((y) => pc.set(y.id, y));
+    nhomOto = x.recordsets[1].filter((n) => n.so_hv);
+    ds.sort((a, b) => String(pc.get(a.id)?.giao_vien || "~").localeCompare(String(pc.get(b.id)?.giao_vien || "~"), "vi") || a.id - b.id);
+  }
 
   // ảnh gốc từng HV (đọc 1 lần, dùng cho cả Excel lẫn thư mục)
   const anh = new Map();
@@ -245,7 +259,7 @@ async function xuatExcel(lopId, opts = {}) {
   const ws = wb.addWorksheet("Danh sách học viên", { views: [{ state: "frozen", ySplit: 4 }] });
   const cot = [
     ["STT", 6], ...(kemAnh ? [["Ảnh", 11]] : []), ["Mã hồ sơ", 19], ["Họ và tên", 26], ["Ngày sinh", 12], ["Giới tính", 9], ["CCCD", 15],
-    ["SĐT", 13], ["Địa chỉ", 36], ["Hạng", 7], ["Đầu mối", 20], ["Phải thu", 13], ["Đã thu", 13], ["Còn lại", 13],
+    ["SĐT", 13], ["Địa chỉ", 36], ["Hạng", 7], ...(oto ? [["Giáo viên phụ trách", 22], ["Xe tập lái", 13], ["Xe BSTĐ", 13]] : []), ["Đầu mối", 20], ["Phải thu", 13], ["Đã thu", 13], ["Còn lại", 13],
     ["Học phí", 12], ["Đào tạo", 15], ["Ngày vào lớp", 13], ...(thuMuc ? [["Tên file ảnh", 34]] : []),
   ];
   ws.columns = cot.map(([, w]) => ({ width: w }));
@@ -274,7 +288,7 @@ async function xuatExcel(lopId, opts = {}) {
     const row = ws.getRow(5 + i);
     const gt = [
       i + 1, ...(kemAnh ? [""] : []), h.ma_ho_so, h.ho_ten, fmtNgay(h.ngay_sinh), h.gioi_tinh || "", h.cccd || "", h.dien_thoai || "", h.dia_chi || "",
-      h.hang || "", h.dau_moi || "", h.phai_thu ?? "", h.da_thu, h.con_lai, TT_THU[h.trang_thai_thu], TT_DAO_TAO[h.trang_thai_dao_tao],
+      h.hang || "", ...(oto ? [pc.get(h.id)?.giao_vien || "", pc.get(h.id)?.xe || "", pc.get(h.id)?.xe_b1 || ""] : []), h.dau_moi || "", h.phai_thu ?? "", h.da_thu, h.con_lai, TT_THU[h.trang_thai_thu], TT_DAO_TAO[h.trang_thai_dao_tao],
       fmtNgay(h.xep_lop_at), ...(thuMuc ? [anh.has(h.id) ? `anh_hoc_vien/${tenFile(h, i)}` : "(chưa có ảnh)"] : []),
     ];
     gt.forEach((v, j) => {
@@ -291,6 +305,33 @@ async function xuatExcel(lopId, opts = {}) {
       ws.addImage(imgId, { tl: { col: 1.12, row: 4 + i + 0.06 }, ext: { width: 60, height: 75 }, editAs: "oneCell" });
     }
   });
+
+  if (oto) {
+    const ws2 = wb.addWorksheet("Phân công GV - Xe");
+    ws2.columns = [{ width: 6 }, { width: 28 }, { width: 15 }, { width: 15 }, { width: 8 }, { width: 70 }];
+    ws2.mergeCells(1, 1, 1, 6);
+    ws2.getCell(1, 1).value = `PHÂN CÔNG GIÁO VIÊN – XE LỚP ${tenLop.toUpperCase()}`;
+    ws2.getCell(1, 1).font = { bold: true, size: 14, color: { argb: "FF0646A8" } };
+    ws2.getCell(1, 1).alignment = { horizontal: "center" };
+    const h2 = ws2.getRow(3);
+    ["STT", "Giáo viên", "Xe tập lái", "Xe BSTĐ", "Số HV", "Học viên"].forEach((t, i) => {
+      const c = h2.getCell(i + 1);
+      c.value = t;
+      c.font = { bold: true, color: { argb: "FFFFFFFF" } };
+      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF16357A" } };
+      c.alignment = { horizontal: "center" };
+    });
+    nhomOto.forEach((n, i) => {
+      const ten = tatCa.filter((h) => pc.get(h.id)?.giao_vien === n.giao_vien).map((h) => h.ho_ten).join(", ");
+      const row = ws2.getRow(4 + i);
+      [i + 1, n.giao_vien || "", n.xe || "", n.xe_b1 || "", n.so_hv, ten].forEach((v, j) => {
+        const c = row.getCell(j + 1);
+        c.value = v;
+        c.border = { top: vien, left: vien, bottom: vien, right: vien };
+        c.alignment = { vertical: "middle", wrapText: true, horizontal: [0, 4].includes(j) ? "center" : undefined };
+      });
+    });
+  }
 
   const excel = Buffer.from(await wb.xlsx.writeBuffer());
   const goc = `DS_lop_${boDau(tenLop).replace(/[^\w]+/g, "_")}`;

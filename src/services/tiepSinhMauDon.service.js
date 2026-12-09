@@ -75,7 +75,8 @@ function hocPhi(hs, cfg = {}) {
     return s ? Number(s) : null;
   };
   const lh = String(hs.loai_hinh || "");
-  const key = /^hạng\s*a1/i.test(lh) ? "gia_a1" : /côn tay/i.test(lh) ? "gia_a_con_tay" : /tay ga/i.test(lh) ? "gia_a_tay_ga" : null;
+  const key = /^hạng\s*a1/i.test(lh) ? "gia_a1" : /côn tay/i.test(lh) ? "gia_a_con_tay" : /tay ga/i.test(lh) ? "gia_a_tay_ga"
+    : /^hạng\s*b1/i.test(lh) ? "gia_b1" : /^hạng\s*b2/i.test(lh) ? "gia_b2" : /^hạng\s*c1/i.test(lh) ? "gia_c1" : null;
   return key ? so(cfg[key]) : null;
 }
 

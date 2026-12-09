@@ -355,6 +355,8 @@ function normalizeHang(v) {
   return m ? m[0] : s.slice(0, 10);
 }
 
+const khoaHocMacDinh = (hang) => (["B", "B1", "B2", "C", "C1"].includes(String(hang || "").toUpperCase()) ? "Đào tạo lái xe ô tô" : "Đào tạo lái xe mô tô");
+
 function cleanPayload(data = {}) {
   const out = {};
   for (const key of Object.keys(EDITABLE)) {
@@ -803,7 +805,7 @@ async function create(body = {}, nguoi = null) {
   const data = cleanPayload(body);
   if (!data.ho_ten) throw httpError(400, "Thiếu họ và tên");
   if (!data.hang) data.hang = "A1";
-  if (!data.khoa_hoc) data.khoa_hoc = "Đào tạo lái xe mô tô";
+  if (!data.khoa_hoc) data.khoa_hoc = khoaHocMacDinh(data.hang);
   if (!data.dau_moi) data.dau_moi = DAU_MOI_MAC_DINH;
   await ghiNhoDauMoi(pool, data.dau_moi);
   const existing = await findOpenByCccd(pool, data.cccd);
@@ -1031,7 +1033,13 @@ const GIA_KEY = {
   "Hạng A1": "gia_a1",
   "Hạng A - Xe côn tay (A)": "gia_a_con_tay",
   "Hạng A - Xe tay ga (A.02)": "gia_a_tay_ga",
+  // Ô tô
+  "Hạng B1 - Ô tô số tự động": "gia_b1",
+  "Hạng B2 - Ô tô số sàn": "gia_b2",
+  "Hạng C1 - Ô tô tải": "gia_c1",
 };
+const HANG_O_TO = ["B", "B1", "B2", "C", "C1"];
+const laHangOTo = (hang) => HANG_O_TO.includes(String(hang || "").toUpperCase());
 const KHAM_TRUNG_TAM = "Khám theo lịch trung tâm";
 const TU_KHAM = "Tự khám - tự nộp";
 const DA_DUYET_XONG = [TRANG_THAI.DA_DUYET, TRANG_THAI.DA_IN];
@@ -1046,8 +1054,8 @@ const vnd = (n) => `${Number(n || 0).toLocaleString("vi-VN")} đ`;
 function tinhPhaiThu(hs, cfg) {
   const key = GIA_KEY[hs.loai_hinh];
   const giaGoc = key ? soTien(cfg[key]) : null;
-  // Đã có GPLX ô tô -> giảm trừ học phí
-  const giamTru = hs.gplx_hang ? soTien(cfg.giam_tru_gplx) || 0 : 0;
+  // HV mô tô đã có GPLX ô tô -> giảm trừ học phí (không áp dụng cho học viên học ô tô)
+  const giamTru = hs.gplx_hang && !laHangOTo(hs.hang || normalizeHang(hs.loai_hinh)) ? soTien(cfg.giam_tru_gplx) || 0 : 0;
   const hocPhi = giaGoc === null ? null : Math.max(0, giaGoc - giamTru);
   const phiKham = hs.kham_suc_khoe === KHAM_TRUNG_TAM ? soTien(cfg.phi_kham_suc_khoe) : 0;
   const nhapTay = soTien(hs.tong_thu);
@@ -1481,7 +1489,7 @@ async function xoaDauMoi(ten) {
 const CFG_KEYS = [
   "google_form_url", "spreadsheet_id", "gid", "dia_diem_hoc_mac_dinh", "apps_script_url", "apps_script_key",
   // bảng giá (VNĐ) theo loại hình học + phí khám sức khoẻ theo lịch trung tâm
-  "gia_a1", "gia_a_con_tay", "gia_a_tay_ga", "phi_kham_suc_khoe",
+  "gia_a1", "gia_a_con_tay", "gia_a_tay_ga", "gia_b1", "gia_b2", "gia_c1", "phi_kham_suc_khoe",
   // giảm trừ học phí khi HV đã có GPLX ô tô
   "giam_tru_gplx",
 ];
@@ -1623,7 +1631,7 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
       const { thoi_gian_khai, nguon_ref, ...fields } = row;
       const data = cleanPayload(fields);
       if (!data.hang) data.hang = "A1";
-      if (!data.khoa_hoc) data.khoa_hoc = "Đào tạo lái xe mô tô";
+      if (!data.khoa_hoc) data.khoa_hoc = khoaHocMacDinh(data.hang);
       if (!data.dia_diem_hoc && cfg.dia_diem_hoc_mac_dinh) data.dia_diem_hoc = cfg.dia_diem_hoc_mac_dinh;
 
       // Cùng 1 lượt khai (đã nhập trước đó) = cùng mã phiếu trên sheet; hoặc hồ sơ cùng CCCD được tạo SAU lúc HV khai

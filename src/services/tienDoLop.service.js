@@ -14,7 +14,10 @@ const mssql = require("mssql");
 const connectSQL = require("../configs/sql");
 const xepLop = require("./xepLop.service");
 
-const { ensureTables: ensureXepLop, LOP_TABLE, TABLE, DA_THU_APPLY, HV_COLUMNS, layLop, rowKhaiGiang, chuoi, httpError, trongGiaoDich } = xepLop._internal;
+const { ensureTables: ensureXepLop, LOP_TABLE, TABLE, DA_THU_APPLY, DU_DIEU_KIEN, HV_COLUMNS, layLop, rowKhaiGiang, chuoi, httpError, trongGiaoDich } = xepLop._internal;
+const HANG_HV = "(CASE WHEN h.loai_hinh LIKE N'%A.02%' THEN 'A.02' ELSE h.hang END)";
+// Hạng cần thêm xe B1 (xe số tự động) đi kèm xe chính
+const canXeB1 = (hang) => ["B2", "C1"].includes(String(hang || "").toUpperCase());
 const NHOM_TABLE = "lop_nhom_gv_xe";
 const XE_TABLE = "xe";
 const DK_TABLE = "dang_ky_xe_gv";
@@ -40,6 +43,7 @@ function ensureTables() {
         );
         CREATE INDEX IX_${NHOM_TABLE}_lop ON ${NHOM_TABLE}(lop_id);
       END
+      IF COL_LENGTH('${NHOM_TABLE}', 'xe_b1') IS NULL ALTER TABLE ${NHOM_TABLE} ADD xe_b1 NVARCHAR(50) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'ngay_ket_thuc') IS NULL ALTER TABLE ${LOP_TABLE} ADD ngay_ket_thuc DATE NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'ghi_chu_tien_do') IS NULL ALTER TABLE ${LOP_TABLE} ADD ghi_chu_tien_do NVARCHAR(1000) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'xac_thuc_at') IS NULL ALTER TABLE ${LOP_TABLE} ADD xac_thuc_at DATETIME NULL;
@@ -86,7 +90,7 @@ async function goiY(hang) {
 
 async function layNhom(pool, lopId) {
   const r = await pool.request().input("lop", mssql.Int, lopId).query(`
-    SELECT n.id, n.stt, n.giao_vien, n.xe, CONVERT(varchar(19), n.created_at, 120) AS created_at, (SELECT COUNT(*) FROM ${TABLE} h WITH (NOLOCK) WHERE h.nhom_id = n.id) AS so_hv
+    SELECT n.id, n.stt, n.giao_vien, n.xe, n.xe_b1, CONVERT(varchar(19), n.created_at, 120) AS created_at, (SELECT COUNT(*) FROM ${TABLE} h WITH (NOLOCK) WHERE h.nhom_id = n.id) AS so_hv
     FROM ${NHOM_TABLE} n WITH (NOLOCK) WHERE n.lop_id = @lop ORDER BY n.stt`);
   return r.recordset;
 }
@@ -95,7 +99,7 @@ async function layNhom(pool, lopId) {
 async function trungLich(pool, lop, nhom) {
   if (!nhom.length) return [];
   const r = await pool.request().input("id", mssql.Int, lop.id).query(`
-    SELECT n.giao_vien, n.xe, l.hang, l.khoa, CONVERT(varchar(10), l.ngay_khai_giang, 23) AS bd, CONVERT(varchar(10), l.ngay_ket_thuc, 23) AS kt
+    SELECT n.giao_vien, n.xe, n.xe_b1, l.hang, l.khoa, CONVERT(varchar(10), l.ngay_khai_giang, 23) AS bd, CONVERT(varchar(10), l.ngay_ket_thuc, 23) AS kt
     FROM ${NHOM_TABLE} n WITH (NOLOCK) JOIN ${LOP_TABLE} l WITH (NOLOCK) ON l.id = n.lop_id
     WHERE n.lop_id <> @id AND (l.ngay_ket_thuc IS NULL OR l.ngay_ket_thuc >= CAST(GETDATE() AS date))`);
   const bd = lop.ngay_khai_giang || "0000-00-00";
@@ -108,7 +112,10 @@ async function trungLich(pool, lop, nhom) {
       if (n.giao_vien && k.giao_vien && n.giao_vien.trim().toLowerCase() === k.giao_vien.trim().toLowerCase()) {
         out.push(`Giáo viên ${n.giao_vien} (nhóm ${n.stt}) đang dạy lớp ${k.hang} - ${k.khoa}`);
       }
-      if (n.xe && k.xe && chuanBienSo(n.xe) === chuanBienSo(k.xe)) out.push(`Xe ${n.xe} (nhóm ${n.stt}) đang dùng cho lớp ${k.hang} - ${k.khoa}`);
+      const xeKia = [k.xe, k.xe_b1].filter(Boolean).map(chuanBienSo);
+      for (const x of [n.xe, n.xe_b1].filter(Boolean)) {
+        if (xeKia.includes(chuanBienSo(x))) out.push(`Xe ${x} (nhóm ${n.stt}) đang dùng cho lớp ${k.hang} - ${k.khoa}`);
+      }
     }
   }
   return [...new Set(out)];
@@ -116,7 +123,7 @@ async function trungLich(pool, lop, nhom) {
 
 /** Xe hết hạn giấy phép xe tập lái trước khi lớp kết thúc / xe không có trong danh sách xe */
 async function kiemTraXe(pool, lop, nhom) {
-  const ds = nhom.filter((n) => n.xe);
+  const ds = nhom.flatMap((n) => [n.xe && { stt: n.stt, xe: n.xe }, n.xe_b1 && { stt: n.stt, xe: n.xe_b1 }]).filter(Boolean);
   if (!ds.length) return [];
   const r = await pool.request().query(`SELECT bien_so_xe, CONVERT(varchar(10), ngay_het_han_gpxtl, 23) AS het_han FROM ${XE_TABLE} WITH (NOLOCK)`);
   const map = new Map(r.recordset.map((x) => [chuanBienSo(x.bien_so_xe), x.het_han]));
@@ -128,6 +135,24 @@ async function kiemTraXe(pool, lop, nhom) {
     else if (map.get(k) && map.get(k) < moc) out.push(`Xe ${n.xe} (nhóm ${n.stt}) hết hạn giấy phép xe tập lái ngày ${map.get(k).split("-").reverse().join("/")}`);
   }
   return out;
+}
+
+/** Giáo viên / xe đang bận ở lớp khác có thời gian trùng lớp này (để lọc danh sách còn trống) */
+async function banLop(pool, lop) {
+  const r = await pool.request().input("id", mssql.Int, lop.id).query(`
+    SELECT n.giao_vien, n.xe, n.xe_b1, CONVERT(varchar(10), l.ngay_khai_giang, 23) AS bd, CONVERT(varchar(10), l.ngay_ket_thuc, 23) AS kt
+    FROM ${NHOM_TABLE} n WITH (NOLOCK) JOIN ${LOP_TABLE} l WITH (NOLOCK) ON l.id = n.lop_id
+    WHERE n.lop_id <> @id AND (l.ngay_ket_thuc IS NULL OR l.ngay_ket_thuc >= CAST(GETDATE() AS date))`);
+  const bd = lop.ngay_khai_giang || "0000-00-00";
+  const kt = lop.ngay_ket_thuc || "9999-12-31";
+  const gv = new Set();
+  const xe = new Set();
+  for (const k of r.recordset) {
+    if (!((k.bd || "0000-00-00") <= kt && (k.kt || "9999-12-31") >= bd)) continue;
+    if (k.giao_vien) gv.add(k.giao_vien.trim().toLowerCase());
+    for (const x of [k.xe, k.xe_b1]) if (x) xe.add(chuanBienSo(x));
+  }
+  return { giao_vien: [...gv], xe: [...xe] };
 }
 
 async function chiTiet(id) {
@@ -146,14 +171,29 @@ async function chiTiet(id) {
   ]);
   const hocVien = hv.recordset;
   const daGhep = hocVien.filter((h) => h.nhom_id).length;
-  const thieuGvXe = nhom.filter((n) => !n.giao_vien || (!n.xe && !laMoTo(lop.hang)));
-  const [trung, loiXe] = await Promise.all([trungLich(pool, lop, nhom), kiemTraXe(pool, lop, nhom)]);
+  const thieuGvXe = nhom.filter((n) => !n.giao_vien || (!n.xe && !laMoTo(lop.hang)) || (canXeB1(lop.hang) && !n.xe_b1));
+  const [trung, loiXe, ban] = await Promise.all([trungLich(pool, lop, nhom), kiemTraXe(pool, lop, nhom), banLop(pool, lop)]);
+  // Trùng ngay trong lớp: 1 GV / 1 xe ở 2 nhóm, 1 CCCD 2 hồ sơ
+  const trungTrong = [];
+  const dem = (arr) => arr.reduce((m, [k, v]) => (k ? m.set(k, [...(m.get(k) || []), v]) : m), new Map());
+  for (const [, ds] of dem(nhom.map((n) => [n.giao_vien && n.giao_vien.trim().toLowerCase(), n]))) {
+    if (ds.length > 1) trungTrong.push(`Giáo viên ${ds[0].giao_vien} có ở ${ds.length} nhóm (${ds.map((n) => n.stt).join(", ")})`);
+  }
+  for (const [, ds] of dem(nhom.flatMap((n) => [[n.xe && chuanBienSo(n.xe), { stt: n.stt, xe: n.xe }], [n.xe_b1 && chuanBienSo(n.xe_b1), { stt: n.stt, xe: n.xe_b1 }]]))) {
+    if (ds.length > 1) trungTrong.push(`Xe ${ds[0].xe} dùng cho ${ds.length} nhóm (${[...new Set(ds.map((n) => n.stt))].join(", ")})`);
+  }
+  for (const [, ds] of dem(hocVien.map((h) => [h.cccd && String(h.cccd).trim(), h]))) {
+    if (ds.length > 1) trungTrong.push(`CCCD ${ds[0].cccd} trùng ${ds.length} hồ sơ (${ds.map((h) => h.ho_ten).join(", ")})`);
+  }
+  const quaTai = nhom.filter((n) => n.so_hv > HV_MOI_NHOM);
 
   const canhBao = [];
   if (!nhom.length) canhBao.push({ muc: "warn", text: "Chưa có nhóm giáo viên – xe nào" });
   else if (thieuGvXe.length) canhBao.push({ muc: "warn", text: `${thieuGvXe.length} nhóm chưa đủ giáo viên${laMoTo(lop.hang) ? "" : " / xe"} (nhóm ${thieuGvXe.map((n) => n.stt).join(", ")})` });
   else if (!loiXe.length) canhBao.push({ muc: "ok", text: "Tất cả giáo viên, xe đều đủ điều kiện" });
   loiXe.forEach((t) => canhBao.push({ muc: "error", text: t }));
+  trungTrong.forEach((t) => canhBao.push({ muc: "error", text: `Trùng: ${t}` }));
+  quaTai.forEach((n) => canhBao.push({ muc: "error", text: `Nhóm ${n.stt} có ${n.so_hv} học viên (tối đa ${HV_MOI_NHOM})` }));
   if (nhom.length) {
     if (trung.length) trung.forEach((t) => canhBao.push({ muc: "error", text: `Trùng lịch: ${t}` }));
     else canhBao.push({ muc: "ok", text: "Không trùng lịch với lớp khác" });
@@ -169,6 +209,8 @@ async function chiTiet(id) {
     nhom,
     hv_moi_nhom: HV_MOI_NHOM,
     bat_buoc_xe: !laMoTo(lop.hang),
+    can_xe_b1: canXeB1(lop.hang),
+    ban,
     canh_bao: canhBao,
     du_dieu_kien_xac_thuc: hocVien.length > 0 && !loi.length,
     tong_quan: {
@@ -176,6 +218,7 @@ async function chiTiet(id) {
       da_ghep: daGhep,
       giao_vien: new Set(nhom.map((n) => n.giao_vien && n.giao_vien.trim().toLowerCase()).filter(Boolean)).size,
       xe: new Set(nhom.map((n) => n.xe && chuanBienSo(n.xe)).filter(Boolean)).size,
+      xe_b1: new Set(nhom.map((n) => n.xe_b1 && chuanBienSo(n.xe_b1)).filter(Boolean)).size,
     },
   };
 }
@@ -206,15 +249,17 @@ async function luuNhom(lopId, nhomId, body = {}) {
   const lop = await canSua(pool, lopId);
   const gv = chuoi(body.giao_vien);
   const xe = chuoi(body.xe, 50);
+  const xeB1 = canXeB1(lop.hang) ? chuoi(body.xe_b1, 50) : null;
+  if (xe && xeB1 && chuanBienSo(xe) === chuanBienSo(xeB1)) throw httpError(400, "Xe B1 đi kèm phải khác xe tập lái chính");
   if (nhomId) {
     const r = await pool.request().input("id", mssql.Int, Number(nhomId)).input("lop", mssql.Int, lop.id)
-      .input("gv", mssql.NVarChar(255), gv).input("xe", mssql.NVarChar(50), xe)
-      .query(`UPDATE ${NHOM_TABLE} SET giao_vien = @gv, xe = @xe WHERE id = @id AND lop_id = @lop; SELECT @@ROWCOUNT AS n`);
+      .input("gv", mssql.NVarChar(255), gv).input("xe", mssql.NVarChar(50), xe).input("b1", mssql.NVarChar(50), xeB1)
+      .query(`UPDATE ${NHOM_TABLE} SET giao_vien = @gv, xe = @xe, xe_b1 = @b1 WHERE id = @id AND lop_id = @lop; SELECT @@ROWCOUNT AS n`);
     if (!r.recordset[0].n) throw httpError(404, "Không tìm thấy nhóm");
   } else {
-    await pool.request().input("lop", mssql.Int, lop.id).input("gv", mssql.NVarChar(255), gv).input("xe", mssql.NVarChar(50), xe)
-      .query(`INSERT INTO ${NHOM_TABLE} (lop_id, stt, giao_vien, xe)
-              SELECT @lop, ISNULL(MAX(stt), 0) + 1, @gv, @xe FROM ${NHOM_TABLE} WHERE lop_id = @lop`);
+    await pool.request().input("lop", mssql.Int, lop.id).input("gv", mssql.NVarChar(255), gv).input("xe", mssql.NVarChar(50), xe).input("b1", mssql.NVarChar(50), xeB1)
+      .query(`INSERT INTO ${NHOM_TABLE} (lop_id, stt, giao_vien, xe, xe_b1)
+              SELECT @lop, ISNULL(MAX(stt), 0) + 1, @gv, @xe, @b1 FROM ${NHOM_TABLE} WHERE lop_id = @lop`);
   }
   return chiTiet(lop.id);
 }
@@ -247,6 +292,10 @@ async function ganNhom(lopId, body = {}) {
     const n = await pool.request().input("id", mssql.Int, nhomId).input("lop", mssql.Int, lop.id)
       .query(`SELECT id FROM ${NHOM_TABLE} WHERE id = @id AND lop_id = @lop`);
     if (!n.recordset[0]) throw httpError(404, "Không tìm thấy nhóm");
+    const c = pool.request().input("n", mssql.Int, nhomId);
+    ids.forEach((v, i) => c.input(`i${i}`, mssql.Int, v));
+    const sau = await c.query(`SELECT COUNT(*) AS so FROM ${TABLE} WHERE nhom_id = @n OR id IN (${ids.map((_, i) => `@i${i}`).join(",")})`);
+    if (sau.recordset[0].so > HV_MOI_NHOM) throw httpError(400, `Mỗi nhóm tối đa ${HV_MOI_NHOM} học viên — nhóm này sẽ có ${sau.recordset[0].so}`);
   }
   const req = pool.request().input("lop", mssql.Int, lop.id).input("nhom", mssql.Int, nhomId);
   ids.forEach((v, i) => req.input(`i${i}`, mssql.Int, v));
@@ -278,11 +327,11 @@ async function tuDongGhep(lopId) {
     const [gy, ban] = await Promise.all([
       goiY(lop.hang),
       pool.request().input("id", mssql.Int, lop.id).query(`
-        SELECT n.giao_vien, n.xe FROM ${NHOM_TABLE} n JOIN ${LOP_TABLE} l ON l.id = n.lop_id
+        SELECT n.giao_vien, n.xe, n.xe_b1 FROM ${NHOM_TABLE} n JOIN ${LOP_TABLE} l ON l.id = n.lop_id
         WHERE n.lop_id = @id OR l.ngay_ket_thuc IS NULL OR l.ngay_ket_thuc >= CAST(GETDATE() AS date)`),
     ]);
     const gvBan = new Set(ban.recordset.map((b) => String(b.giao_vien || "").trim().toLowerCase()).filter(Boolean));
-    const xeBan = new Set(ban.recordset.map((b) => chuanBienSo(b.xe)).filter(Boolean));
+    const xeBan = new Set(ban.recordset.flatMap((b) => [b.xe, b.xe_b1]).map(chuanBienSo).filter(Boolean));
     const xeHopLe = new Map(gy.xe.map((x) => [chuanBienSo(x.bien_so_xe), x]));
     const moc = lop.ngay_ket_thuc || lop.ngay_khai_giang || new Date().toISOString().slice(0, 10);
     const xeConHan = (bs) => {
@@ -300,8 +349,13 @@ async function tuDongGhep(lopId) {
         if (!xe) continue;
         xeBan.add(chuanBienSo(xe));
       }
+      let xeB1 = null;
+      if (canXeB1(lop.hang) && g.xe_b1 && chuanBienSo(g.xe_b1) !== chuanBienSo(xe) && !xeBan.has(chuanBienSo(g.xe_b1))) {
+        xeB1 = g.xe_b1;
+        xeBan.add(chuanBienSo(xeB1));
+      }
       gvBan.add(g.ten.trim().toLowerCase());
-      nhomMoi.push({ giao_vien: g.ten, xe });
+      nhomMoi.push({ giao_vien: g.ten, xe, xe_b1: xeB1 });
     }
     while (nhomMoi.length < soNhomMoi) nhomMoi.push({ giao_vien: null, xe: null }); // thiếu GV/xe -> để trống, phân công tay
   }
@@ -316,13 +370,113 @@ async function tuDongGhep(lopId) {
     for (const nm of nhomMoi) {
       const hvIds = cho.splice(0, HV_MOI_NHOM);
       const r = await new mssql.Request(tx).input("lop", mssql.Int, lop.id).input("stt", mssql.Int, ++stt)
-        .input("gv", mssql.NVarChar(255), nm.giao_vien).input("xe", mssql.NVarChar(50), nm.xe)
-        .query(`INSERT INTO ${NHOM_TABLE} (lop_id, stt, giao_vien, xe) OUTPUT INSERTED.id VALUES (@lop, @stt, @gv, @xe)`);
+        .input("gv", mssql.NVarChar(255), nm.giao_vien).input("xe", mssql.NVarChar(50), nm.xe).input("b1", mssql.NVarChar(50), nm.xe_b1 || null)
+        .query(`INSERT INTO ${NHOM_TABLE} (lop_id, stt, giao_vien, xe, xe_b1) OUTPUT INSERTED.id VALUES (@lop, @stt, @gv, @xe, @b1)`);
       const q = new mssql.Request(tx).input("n", mssql.Int, r.recordset[0].id);
       hvIds.forEach((v, i) => q.input(`i${i}`, mssql.Int, v));
       await q.query(`UPDATE ${TABLE} SET nhom_id = @n WHERE id IN (${hvIds.map((_, i) => `@i${i}`).join(",")})`);
     }
   });
+  return chiTiet(lop.id);
+}
+
+/** Học viên đủ điều kiện, chưa vào lớp nào, cùng hạng lớp -> ứng viên để thêm / thay thế */
+async function ungVien(lopId, query = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const lop = await layLop(pool, lopId);
+  const req = pool.request().input("hang", mssql.NVarChar(20), lop.hang);
+  let tim = "";
+  if (chuoi(query.search)) {
+    req.input("q", mssql.NVarChar(255), `%${chuoi(query.search)}%`);
+    tim = "AND (h.ho_ten LIKE @q OR h.cccd LIKE @q OR h.ma_ho_so LIKE @q OR h.dien_thoai LIKE @q)";
+  }
+  const r = await req.query(`SELECT TOP 200 ${HV_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    WHERE ${DU_DIEU_KIEN} AND h.lop_id IS NULL AND ${HANG_HV} = @hang ${tim}
+    ORDER BY COALESCE(h.thoi_gian_khai, h.created_at), h.id`);
+  return r.recordset;
+}
+
+/**
+ * Điều chỉnh học viên của lớp (trước khi xác thực):
+ *  - thay: { cu, moi } học viên mới vào đúng nhóm của người cũ, người cũ trả về danh sách chờ
+ *  - them: { ids, nhom_id }   - bo: { ids }
+ */
+async function dieuChinhHocVien(lopId, body = {}, nguoi = null) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const lop = await canSua(pool, lopId);
+  if (lop.khai_giang_at) throw httpError(400, `Lớp ${lop.hang} - ${lop.khoa} đã khai giảng, không thay đổi học viên được nữa`);
+  const ten = `${lop.hang} - ${lop.khoa}`;
+  const kieu = body.kieu;
+  const ids = (v) => [...new Set((Array.isArray(v) ? v : [v]).map(Number).filter(Boolean))];
+
+  const kiemTraMoi = async (list) => {
+    const q = pool.request();
+    list.forEach((v, i) => q.input(`i${i}`, mssql.Int, v));
+    const r = await q.query(`SELECT h.id, h.ma_ho_so, h.ho_ten, ${HANG_HV} AS hang, h.lop_id, CASE WHEN ${DU_DIEU_KIEN} THEN 1 ELSE 0 END AS du_dk
+      FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE h.id IN (${list.map((_, i) => `@i${i}`).join(",")})`);
+    const loi = [];
+    if (r.recordset.length < list.length) loi.push("Có học viên không tồn tại");
+    for (const h of r.recordset) {
+      const t = `${h.ho_ten} (${h.ma_ho_so})`;
+      if (!h.du_dk) loi.push(`${t} chưa đủ điều kiện`);
+      else if (h.lop_id) loi.push(`${t} đã ở lớp khác`);
+      else if (String(h.hang || "").toUpperCase() !== String(lop.hang).toUpperCase()) loi.push(`${t} học hạng ${h.hang || "—"}, không khớp lớp ${lop.hang}`);
+    }
+    if (loi.length) throw httpError(400, loi.join("; "));
+  };
+  const trongLop = async (list) => {
+    const q = pool.request().input("lop", mssql.Int, lop.id);
+    list.forEach((v, i) => q.input(`i${i}`, mssql.Int, v));
+    const r = await q.query(`SELECT id, nhom_id FROM ${TABLE} WHERE lop_id = @lop AND id IN (${list.map((_, i) => `@i${i}`).join(",")})`);
+    if (r.recordset.length < list.length) throw httpError(400, "Có học viên không thuộc lớp này");
+    return r.recordset;
+  };
+  const vao = (tx, list, nhomId) => {
+    const u = new mssql.Request(tx).input("lop", mssql.Int, lop.id).input("n", mssql.Int, nhomId || null);
+    list.forEach((v, i) => u.input(`i${i}`, mssql.Int, v));
+    return u.query(`UPDATE ${TABLE} SET lop_id = @lop, nhom_id = @n, xep_lop_at = GETDATE(), da_vao_khoa = ${lop.trang_thai === "da_vao_khoa" ? 1 : 0}
+                    WHERE lop_id IS NULL AND id IN (${list.map((_, i) => `@i${i}`).join(",")})`);
+  };
+  const ra = (tx, list) => {
+    const u = new mssql.Request(tx).input("lop", mssql.Int, lop.id);
+    list.forEach((v, i) => u.input(`i${i}`, mssql.Int, v));
+    return u.query(`UPDATE ${TABLE} SET lop_id = NULL, nhom_id = NULL, xep_lop_at = NULL, da_vao_khoa = 0
+                    WHERE lop_id = @lop AND id IN (${list.map((_, i) => `@i${i}`).join(",")})`);
+  };
+
+  if (kieu === "thay") {
+    const [cu] = ids(body.cu);
+    const [moi] = ids(body.moi);
+    if (!cu || !moi) throw httpError(400, "Chọn học viên cần thay và học viên thay thế");
+    const [hvCu] = await trongLop([cu]);
+    await kiemTraMoi([moi]);
+    await trongGiaoDich(async (tx, log) => {
+      await ra(tx, [cu]);
+      await vao(tx, [moi], hvCu.nhom_id);
+      await log(cu, "bo_xep_lop", `Được thay ra khỏi lớp ${ten}`, nguoi);
+      await log(moi, "xep_lop", `Thay vào lớp ${ten}`, nguoi);
+    });
+  } else if (kieu === "them") {
+    const list = ids(body.ids);
+    if (!list.length) throw httpError(400, "Chưa chọn học viên");
+    await kiemTraMoi(list);
+    const si = await pool.request().input("lop", mssql.Int, lop.id).query(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE lop_id = @lop`);
+    if (lop.suc_chua && si.recordset[0].n + list.length > lop.suc_chua) throw httpError(400, `Lớp chỉ còn ${Math.max(0, lop.suc_chua - si.recordset[0].n)} chỗ trống`);
+    await trongGiaoDich(async (tx, log) => {
+      await vao(tx, list, null);
+      for (const v of list) await log(v, "xep_lop", `Thêm vào lớp ${ten}`, nguoi);
+    });
+  } else if (kieu === "bo") {
+    const list = ids(body.ids);
+    if (!list.length) throw httpError(400, "Chưa chọn học viên");
+    await trongLop(list);
+    await trongGiaoDich(async (tx, log) => {
+      await ra(tx, list);
+      for (const v of list) await log(v, "bo_xep_lop", `Bỏ khỏi lớp ${ten}`, nguoi);
+    });
+  } else throw httpError(400, "Thao tác không hợp lệ");
   return chiTiet(lop.id);
 }
 
@@ -339,4 +493,4 @@ async function xacThuc(id, nguoi = null, huy = false) {
   return chiTiet(ct.lop.id);
 }
 
-module.exports = { chiTiet, goiY, luuThongTin, luuNhom, xoaNhom, ganNhom, tuDongGhep, xacThuc };
+module.exports = { chiTiet, goiY, luuThongTin, luuNhom, xoaNhom, ganNhom, tuDongGhep, xacThuc, ungVien, dieuChinhHocVien };
