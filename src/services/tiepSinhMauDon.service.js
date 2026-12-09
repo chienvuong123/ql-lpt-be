@@ -77,7 +77,18 @@ function hocPhi(hs, cfg = {}) {
   const lh = String(hs.loai_hinh || "");
   const key = /^hạng\s*a1/i.test(lh) ? "gia_a1" : /côn tay/i.test(lh) ? "gia_a_con_tay" : /tay ga/i.test(lh) ? "gia_a_tay_ga"
     : /^hạng\s*b1/i.test(lh) ? "gia_b1" : /^hạng\s*b2/i.test(lh) ? "gia_b2" : /^hạng\s*c1/i.test(lh) ? "gia_c1" : null;
-  return key ? so(cfg[key]) : null;
+  // Bảng giá theo thời gian áp dụng: lấy biểu giá của ngày khai hồ sơ
+  const ngay = String(hs.thoi_gian_khai || hs.created_at || new Date().toISOString()).slice(0, 10);
+  const loai = ["gia_b1", "gia_b2", "gia_c1"].includes(key) ? "oto" : "moto"; // bảng giá mô tô / ô tô riêng
+  const bg = Array.isArray(cfg.bang_gia)
+    ? cfg.bang_gia.find((b) => (b.loai || "moto") === loai && b.tu_ngay <= ngay && (!b.den_ngay || b.den_ngay >= ngay)) || {}
+    : cfg;
+  if (!key) return null;
+  // biểu giá có chi tiết khoản thu -> học phí của hạng (tắt học phí = 0)
+  let ct = bg.chi_tiet;
+  if (typeof ct === "string") { try { ct = JSON.parse(ct); } catch { ct = null; } }
+  if (ct?.hang) return ct.khoan?.includes("hoc_phi") ? so(ct.hang[key]?.hoc_phi) : 0;
+  return so(bg[key]);
 }
 
 const fmtDate = (iso) => {

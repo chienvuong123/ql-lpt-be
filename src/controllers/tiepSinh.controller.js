@@ -68,6 +68,12 @@ module.exports = {
   ktDuyetDot: wrap((req) => keToan.duyetDot(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt thu"),
   ktDuyetBoHoc: wrap((req) => keToan.duyetBoHoc(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt học viên bỏ học"),
   ktThuPhi: wrap((req) => keToan.thuPhi(req.params.id, req.body, nguoiThaoTac(req)), "Đã xác nhận thu phí"),
+  // Bảng giá theo thời gian áp dụng (chỉ Phòng Kế toán cài đặt)
+  ktBangGia: wrap((req) => service.danhSachBangGia(req.query), "Lấy bảng giá thành công"),
+  ktLichSuBangGia: wrap((req) => service.lichSuBangGia(req.query), "Lấy lịch sử bảng giá thành công"),
+  ktThemBangGia: wrap((req) => service.themBangGia(req.body, nguoiThaoTac(req)), "Đã thêm bảng giá mới"),
+  ktSuaBangGia: wrap((req) => service.suaBangGia(req.params.id, req.body, nguoiThaoTac(req)), "Đã cập nhật bảng giá"),
+  ktXoaBangGia: wrap((req) => service.xoaBangGia(req.params.id, nguoiThaoTac(req)), "Đã xoá bảng giá"),
   ktChietKhau: wrap((req) => keToan.datChietKhau(req.params.id, req.body, nguoiThaoTac(req), "ke_toan"), "Đã cập nhật chiết khấu"),
   chietKhau: wrap((req) => keToan.datChietKhau(req.params.id, req.body, nguoiThaoTac(req), "tiep_sinh"), "Đã cập nhật chiết khấu"),
   // Đào tạo — xếp lớp
@@ -120,6 +126,8 @@ module.exports = {
   },
   xlChiTietDauMoi: wrap((req) => xepLop.chiTietDauMoi(req.query.ten), "Lấy chi tiết đầu mối thành công"),
   xlDoiDauMoi: wrap((req) => xepLop.doiDauMoi(req.body, nguoiThaoTac(req)), "Đã đổi đầu mối"),
+  xlSuaHocVienCtv: wrap((req) => service.suaHocVienCtv(req.params.id, req.body, nguoiThaoTac(req)), "Đã cập nhật thông tin học viên"),
+  xlXoaHocVienCtv: wrap((req) => service.xoaHocVienCtv(req.body?.ids, nguoiThaoTac(req)), "Đã xoá học viên"),
   xlBoCtv: wrap((req) => {
     canAdmin(req, "bỏ CTV");
     return xepLop.boCtv(req.body);

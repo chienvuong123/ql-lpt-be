@@ -251,7 +251,7 @@ async function duDieuKien(query = {}) {
   const r = await req.query(`
     SELECT COUNT(*) AS total FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${w};
 
-    SELECT ${HV_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    SELECT ${HV_COLUMNS}, CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, CONVERT(varchar(19), h.updated_at, 120) AS updated_at FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     WHERE ${w}
     ORDER BY ${cuDenMoi ? "COALESCE(h.thoi_gian_khai, h.created_at) ASC, h.id ASC" : "t.lan_thu_cuoi DESC, h.id DESC"}
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
@@ -440,6 +440,7 @@ async function chiTietDauMoi(ten) {
     SELECT ${DM_INFO} FROM ${DAU_MOI_TABLE} dm WHERE dm.ten = @ten;
 
     SELECT ${HV_COLUMNS}, h.bo_hoc_at, h.nop_kt_at, h.nop_kt_so_tien AS phai_thu, t.da_thu,
+      CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, CONVERT(varchar(19), h.updated_at, 120) AS updated_at,
       CONVERT(varchar(19), h.khai_giang_at, 120) AS khai_giang_at,
       CASE WHEN ${DU_DIEU_KIEN} THEN 1 ELSE 0 END AS du_dk, l.hang AS lop_hang, l.khoa AS lop_khoa, l.trang_thai AS lop_trang_thai
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}

@@ -13,7 +13,7 @@ const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
-const { ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh } = tiepSinh._internal;
+const { ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const HINH_THUC = { tien_mat: "Tiền mặt", chuyen_khoan: "Chuyển khoản" };
 
@@ -48,6 +48,8 @@ function ensureTables() {
       IF @uq IS NOT NULL EXEC('ALTER TABLE ${PHIEU_TABLE} DROP CONSTRAINT ' + @uq);
       IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_${PHIEU_TABLE}_so_phieu')
         CREATE INDEX IX_${PHIEU_TABLE}_so_phieu ON ${PHIEU_TABLE}(so_phieu);
+      -- Phiếu thu ghi các khoản đã thu (JSON { hoc_phi, phi_sk, phi_sh, phi_gplx, phi_khac }); NULL = phiếu cũ (chia theo thứ tự khoản)
+      IF COL_LENGTH('${PHIEU_TABLE}', 'chi_tiet') IS NULL ALTER TABLE ${PHIEU_TABLE} ADD chi_tiet NVARCHAR(MAX) NULL;
     `);
   })().catch((err) => {
     _initPromise = null;
@@ -55,6 +57,69 @@ function ensureTables() {
   });
   return _initPromise;
 }
+
+// ─── Thu theo khoản (Học phí, Phí SK, Phí SH, Phí GPLX, Phí khác) ───
+const docChiTietPhieu = (p) => {
+  if (!p?.chi_tiet) return null;
+  try {
+    return typeof p.chi_tiet === "string" ? JSON.parse(p.chi_tiet) : p.chi_tiet;
+  } catch {
+    return null;
+  }
+};
+const tenCacKhoan = (ds) => ds.map((k) => TEN_KHOAN[k]).join(", ");
+/** Phải thu theo khoản khớp với tổng phải thu đã chốt (chênh lệch dồn vào học phí) */
+function khopTong(khoanTien, tong) {
+  if (!khoanTien || tong === null || tong === undefined) return khoanTien;
+  const kt = { ...khoanTien };
+  let lech = Number(tong) - KHOAN_THU.reduce((s, k) => s + (kt[k] || 0), 0);
+  if (lech > 0) kt.hoc_phi = (kt.hoc_phi || 0) + lech;
+  for (const k of KHOAN_THU) {
+    if (lech >= 0) break;
+    const d = Math.min(kt[k] || 0, -lech);
+    kt[k] -= d;
+    lech += d;
+  }
+  return kt;
+}
+/** Đã thu / còn nợ theo khoản. Phiếu cũ không ghi khoản -> chia lần lượt theo thứ tự khoản */
+function congNoKhoan(khoanTien, phieus = []) {
+  if (!khoanTien) return null;
+  const da = Object.fromEntries(KHOAN_THU.map((k) => [k, 0]));
+  const ds = [...phieus].sort((a, b) => a.id - b.id);
+  for (const p of ds) {
+    const ct = docChiTietPhieu(p);
+    if (ct) {
+      for (const k of KHOAN_THU) da[k] += Number(ct[k]) || 0;
+      continue;
+    }
+    let con = Number(p.so_tien) || 0;
+    for (const k of KHOAN_THU) {
+      const d = Math.min(Math.max(0, (khoanTien[k] || 0) - da[k]), con);
+      da[k] += d;
+      con -= d;
+    }
+    if (con > 0) da.hoc_phi += con;
+  }
+  const no = Object.fromEntries(KHOAN_THU.map((k) => [k, Math.max(0, (khoanTien[k] || 0) - da[k])]));
+  return { da_thu_khoan: da, con_no_khoan: no };
+}
+/** Chia số tiền thu vào các khoản còn nợ (theo thứ tự khoản ưu tiên) */
+function chiaKhoan(no, soTien, uuTien = KHOAN_THU) {
+  const ct = {};
+  let con = soTien;
+  for (const k of [...uuTien, ...KHOAN_THU.filter((x) => !uuTien.includes(x))]) {
+    const d = Math.min(no?.[k] || 0, con);
+    if (d > 0) ct[k] = d;
+    con -= d;
+  }
+  if (con > 0) ct.hoc_phi = (ct.hoc_phi || 0) + con;
+  return ct;
+}
+const docKhoan = (v) => {
+  const ds = (Array.isArray(v) ? v : []).filter((k) => KHOAN_THU.includes(k));
+  return KHOAN_THU.filter((k) => ds.includes(k));
+};
 
 // Số đã thu của từng hồ sơ
 const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, MAX(p.created_at) AS lan_thu_cuoi
@@ -68,7 +133,8 @@ const DA_THU_SQL = "(t.da_thu > 0 OR h.kt_duyet_at IS NOT NULL)";
 const TRANG_THAI_SQL = {
   danh_sach: "1 = 1",
   da_thu: DA_THU_SQL,
-  cong_no: `(NOT ${DA_THU_SQL} AND h.kt_bo_hoc_at IS NULL)`, // còn lại: chưa thu đồng nào (bỏ học KT đã duyệt -> không còn nợ)
+  // còn nợ: chưa thu đồng nào, hoặc đã duyệt / thu nhưng còn khoản chưa thu (bỏ học KT đã duyệt -> không còn nợ)
+  cong_no: `(h.kt_bo_hoc_at IS NULL AND (NOT ${DA_THU_SQL} OR (h.trang_thai <> 'bo_hoc' AND h.nop_kt_so_tien IS NOT NULL AND t.da_thu < h.nop_kt_so_tien)))`,
 };
 // Bên gửi lên kế toán (alias h): theo đợt đã gửi; chưa gửi mà nhập DS hàng loạt ở Vào khóa -> Đào tạo
 const NGUON_GUI_SQL = `(CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
@@ -269,7 +335,7 @@ async function thongKe(query = {}) {
     GROUP BY ISNULL(h.loai_hinh, h.hang) ORDER BY COUNT(*) DESC;
 
     -- 4: hồ sơ chờ thu trong kỳ (để tính số tiền chờ thu)
-    SELECT h.id, h.nop_kt_so_tien AS phai_thu, CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at
+    SELECT h.id, h.nop_kt_so_tien AS phai_thu, t.da_thu, CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     WHERE ${PHAM_VI_SQL} AND ${TRANG_THAI_SQL.cong_no} AND ${loc}
       AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @k0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k1;
@@ -279,7 +345,7 @@ async function thongKe(query = {}) {
   let tienChoThu = 0;
   for (let i = 0; i < choThu.length; i += 1000) {
     const lo = await boSungPhaiThu(pool, choThu.slice(i, i + 1000));
-    tienChoThu += lo.reduce((s, x) => s + Number(x.phai_thu || 0), 0);
+    tienChoThu += lo.reduce((s, x) => s + Math.max(0, Number(x.phai_thu || 0) - Number(x.da_thu || 0)), 0);
   }
   const pct = (a, b) => (b ? Math.round(((a - b) / b) * 100) : null);
   const tien = r.recordsets[1][0] || {};
@@ -343,7 +409,7 @@ async function chiTiet(id) {
   const hs = await layHoSoKt(id, pool.request());
   const [anh, phieu, chuyen] = await Promise.all([
     pool.request().input("id", mssql.Int, Number(id))
-      .query(`SELECT anh_chan_dung, trang_thai, CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
+      .query(`SELECT anh_chan_dung, trang_thai, CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at, lop_id, CONVERT(varchar(19), khai_giang_at, 120) AS khai_giang_at,
         khoa_hoc, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham FROM ${TABLE} WHERE id = @id`),
     danhSachPhieu(id, pool),
     // Chuyển học phí / phí khám giữa các học viên (nghiệp vụ bên tiếp sinh)
@@ -357,11 +423,20 @@ async function chiTiet(id) {
   ]);
   const a = anh.recordset[0] || {};
   const [hsDu] = await boSungPhaiThu(pool, [hs]);
+  const [ns, cfg] = await Promise.all([
+    pool.request().input("id", mssql.Int, Number(id)).query(`SELECT ${NOP_KT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE id = @id`),
+    getCauHinh(),
+  ]);
+  const khoanTien = ns.recordset[0] ? khopTong(rowNopKt(ns.recordset[0], cfg).khoan_tien, hsDu.phai_thu) : null;
   return {
     ...withTrangThai(hsDu),
+    khoan_tien: khoanTien,
+    ...congNoKhoan(khoanTien, phieu),
     anh_chan_dung: await docAnh(a.anh_chan_dung),
     trang_thai: a.trang_thai,
     bo_hoc_at: a.bo_hoc_at,
+    lop_id: a.lop_id ?? null,
+    khai_giang_at: a.khai_giang_at || null,
     khoa_hoc: a.khoa_hoc,
     gplx_so: a.gplx_so,
     gplx_ngay_cap: a.gplx_ngay_cap,
@@ -375,9 +450,9 @@ async function danhSachPhieu(id, pool) {
   const r = await pool
     .request()
     .input("id", mssql.Int, Number(id))
-    .query(`SELECT id, so_phieu, so_tien, hinh_thuc, ghi_chu, nguoi_thu, CONVERT(varchar(19), created_at, 120) AS created_at
+    .query(`SELECT id, so_phieu, so_tien, hinh_thuc, ghi_chu, nguoi_thu, chi_tiet, CONVERT(varchar(19), created_at, 120) AS created_at
             FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE ho_so_id = @id ORDER BY id DESC`);
-  return r.recordset;
+  return r.recordset.map((p) => ({ ...p, chi_tiet: docChiTietPhieu(p) }));
 }
 
 /** Thu phí: { so_tien, hinh_thuc, ghi_chu } -> phiếu thu mới + hồ sơ sau khi thu */
@@ -415,6 +490,15 @@ async function thuPhi(id, body = {}, nguoi) {
       await new mssql.Request(tx).input("id", mssql.Int, hs.id).input("st", mssql.Int, soTien)
         .query(`UPDATE ${TABLE} SET nop_kt_so_tien = @st WHERE id = @id`);
     }
+    // Ghi số tiền vào các khoản còn nợ (ưu tiên khoản kế toán chọn, còn lại theo thứ tự)
+    // (tuần tự: 1 transaction không chạy song song nhiều request)
+    const ns = await new mssql.Request(tx).input("id", mssql.Int, hs.id).query(`SELECT ${NOP_KT_COLUMNS} FROM ${TABLE} WHERE id = @id`);
+    const cu = await new mssql.Request(tx).input("id", mssql.Int, hs.id).query(`SELECT id, so_tien, chi_tiet FROM ${PHIEU_TABLE} WHERE ho_so_id = @id`);
+    const cfg = await getCauHinh();
+    const khoanTien = ns.recordset[0] ? khopTong(rowNopKt(ns.recordset[0], cfg).khoan_tien, hs.phai_thu ?? soTien) : null;
+    const no = congNoKhoan(khoanTien, cu.recordset)?.con_no_khoan || null;
+    const uuTien = docKhoan(body.khoan);
+    const chiTiet = chiaKhoan(no, soTien, uuTien.length ? uuTien : KHOAN_THU);
     const soPhieu = await soPhieuTiep(new mssql.Request(tx));
     const ins = await new mssql.Request(tx)
       .input("sp", mssql.VarChar(30), soPhieu)
@@ -423,12 +507,14 @@ async function thuPhi(id, body = {}, nguoi) {
       .input("ht", mssql.VarChar(20), hinhThuc)
       .input("gc", mssql.NVarChar(500), ghiChu)
       .input("ng", mssql.NVarChar(255), nguoi || null)
-      .query(`INSERT INTO ${PHIEU_TABLE}(so_phieu, ho_so_id, so_tien, hinh_thuc, ghi_chu, nguoi_thu)
-              OUTPUT INSERTED.id, INSERTED.so_phieu, INSERTED.so_tien, INSERTED.hinh_thuc, INSERTED.ghi_chu, INSERTED.nguoi_thu,
+      .input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify(chiTiet))
+      .query(`INSERT INTO ${PHIEU_TABLE}(so_phieu, ho_so_id, so_tien, hinh_thuc, ghi_chu, nguoi_thu, chi_tiet)
+              OUTPUT INSERTED.id, INSERTED.so_phieu, INSERTED.so_tien, INSERTED.hinh_thuc, INSERTED.ghi_chu, INSERTED.nguoi_thu, INSERTED.chi_tiet,
                      CONVERT(varchar(19), INSERTED.created_at, 120) AS created_at
-              VALUES (@sp, @id, @st, @ht, @gc, @ng)`);
-    await log(hs.id, "thu_phi", `Kế toán thu ${soTien.toLocaleString("vi-VN")} đ (${HINH_THUC[hinhThuc]}) — phiếu ${soPhieu}${ghiChu ? ` — ${ghiChu}` : ""}`, nguoi, { soTien });
-    return ins.recordset[0];
+              VALUES (@sp, @id, @st, @ht, @gc, @ng, @ct)`);
+    const moTa = Object.entries(chiTiet).map(([k, v]) => `${TEN_KHOAN[k]} ${v.toLocaleString("vi-VN")} đ`).join(", ");
+    await log(hs.id, "thu_phi", `Kế toán thu ${soTien.toLocaleString("vi-VN")} đ (${HINH_THUC[hinhThuc]}: ${moTa}) — phiếu ${soPhieu}${ghiChu ? ` — ${ghiChu}` : ""}`, nguoi, { soTien });
+    return { ...ins.recordset[0], chi_tiet: chiTiet };
   });
   return { phieu, ho_so: await chiTiet(id) };
 }
@@ -503,12 +589,20 @@ const DOT_COLUMNS = `${NOP_KT_COLUMNS}, dia_chi, nop_kt_dot,
 function rowDot(hs, cfg, phieu, dotId) {
   const base = rowNopKt(hs, cfg);
   const baoBoHoc = hs.bo_hoc_dot === dotId;
+  const cuaHs = phieu.filter((p) => p.ho_so_id === hs.id);
+  const soTienDong = base.bo_hoc ? 0 : hs.kt_duyet_at ? hs.nop_kt_so_tien : base.so_tien;
+  const khoanTien = khopTong(base.khoan_tien, soTienDong);
+  const cn = congNoKhoan(khoanTien, cuaHs);
   return {
     ...base,
+    khoan_tien: khoanTien,
+    da_thu_khoan: cn?.da_thu_khoan || null,
+    con_no_khoan: cn?.con_no_khoan || null,
+    da_thu: cuaHs.reduce((t, p) => t + (p.so_tien || 0), 0),
     dia_chi: hs.dia_chi,
     // báo bỏ học ở đợt này nhưng tiền đã gửi đợt trước -> không cộng tiền vào đợt này
     // bỏ học -> 0 (số cũ: bo_hoc_so_tien_cu)
-    so_tien: base.bo_hoc ? 0 : hs.kt_duyet_at ? hs.nop_kt_so_tien : base.so_tien,
+    so_tien: soTienDong,
     bao_bo_hoc: baoBoHoc,
     da_gui_truoc: baoBoHoc && hs.nop_kt_dot !== dotId,
     xong: xongTrongDot(hs, dotId),
@@ -517,7 +611,7 @@ function rowDot(hs, cfg, phieu, dotId) {
     kt_duyet_at: hs.kt_duyet_at,
     kt_nguoi_duyet: hs.kt_nguoi_duyet,
     bo_hoc: hs.trang_thai === "bo_hoc",
-    phieu_thu: phieu.filter((p) => p.ho_so_id === hs.id),
+    phieu_thu: cuaHs,
   };
 }
 
@@ -540,11 +634,12 @@ async function chiTietDot(id) {
       .query(`SELECT ${DOT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_dot = @id OR bo_hoc_dot = @id ORDER BY duyet_at, id`),
     getCauHinh(),
     pool.request().input("id", mssql.Int, Number(id)).query(`
-      SELECT p.id, p.ho_so_id, p.so_phieu, p.so_tien, p.hinh_thuc, p.ghi_chu, p.nguoi_thu, CONVERT(varchar(19), p.created_at, 120) AS created_at
+      SELECT p.id, p.ho_so_id, p.so_phieu, p.so_tien, p.hinh_thuc, p.ghi_chu, p.nguoi_thu, p.chi_tiet, CONVERT(varchar(19), p.created_at, 120) AS created_at
       FROM ${PHIEU_TABLE} p WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = p.ho_so_id
       WHERE h.nop_kt_dot = @id OR h.bo_hoc_dot = @id ORDER BY p.id DESC`),
   ]);
-  const data = r.recordset.map((hs) => rowDot(hs, cfg, ph.recordset, dot.id));
+  const phieu = ph.recordset.map((p) => ({ ...p, chi_tiet: docChiTietPhieu(p) }));
+  const data = r.recordset.map((hs) => rowDot(hs, cfg, phieu, dot.id));
   return {
     dot,
     data,
@@ -556,13 +651,15 @@ async function chiTietDot(id) {
 }
 
 /**
- * Kế toán duyệt thu các học viên đã chọn trong đợt: chốt số phải thu, lập phiếu thu (thu đủ phần còn lại),
- * khoá dữ liệu hồ sơ bên tiếp sinh. Trả về phiếu để in.
+ * Kế toán duyệt thu các học viên đã chọn trong đợt: chốt số phải thu, lập phiếu thu các khoản được tích
+ * (body.khoan — mặc định tất cả), khoản chưa tích -> còn nợ (công nợ). Khoá dữ liệu hồ sơ bên tiếp sinh. Trả về phiếu để in.
  */
 async function duyetDot(id, body = {}, nguoi) {
   await ensureTables();
   const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number).filter(Number.isInteger))];
   if (!ids.length) throw httpError(400, "Chưa chọn học viên nào để duyệt");
+  const khoan = body.khoan === undefined ? KHOAN_THU : docKhoan(body.khoan);
+  if (!khoan.length) throw httpError(400, "Chưa tích khoản thu nào");
   const pool = await connectSQL();
   const dot = await layDot(pool, id);
   const cfg = await getCauHinh();
@@ -573,6 +670,7 @@ async function duyetDot(id, body = {}, nguoi) {
         (SELECT ISNULL(SUM(so_tien), 0) FROM ${PHIEU_TABLE} p WHERE p.ho_so_id = h.id) AS da_thu
       FROM ${TABLE} h WITH (UPDLOCK) WHERE nop_kt_dot = @dot AND id IN (${ids.join(",")})`);
     const byId = new Map(r.recordset.map((x) => [x.id, x]));
+    const phieuCu = await new mssql.Request(tx).query(`SELECT id, ho_so_id, so_tien, chi_tiet FROM ${PHIEU_TABLE} WHERE ho_so_id IN (${ids.join(",")})`);
     const loi = [];
     for (const hid of ids) {
       const hs = byId.get(hid);
@@ -591,23 +689,32 @@ async function duyetDot(id, body = {}, nguoi) {
       const phaiThu = rowNopKt(hs, cfg).so_tien;
       await new mssql.Request(tx).input("id", mssql.Int, hid).input("st", mssql.Int, phaiThu).input("ng", mssql.NVarChar(255), nguoi || null)
         .query(`UPDATE ${TABLE} SET nop_kt_so_tien = @st, kt_duyet_at = GETDATE(), kt_nguoi_duyet = @ng WHERE id = @id`);
-      const canThu = phaiThu - (hs.da_thu || 0);
+      // Thu các khoản được tích (phần còn nợ của khoản đó); khoản chưa tích để lại công nợ
+      const khoanTien = khopTong(rowNopKt(hs, cfg).khoan_tien, phaiThu);
+      const no = congNoKhoan(khoanTien, phieuCu.recordset.filter((p) => p.ho_so_id === hid)).con_no_khoan;
+      const chiTiet = {};
+      for (const k of khoan) if (no[k] > 0) chiTiet[k] = no[k];
+      const canThu = Math.min(Object.values(chiTiet).reduce((t, v) => t + v, 0), Math.max(0, phaiThu - (hs.da_thu || 0)));
+      const conNo = Math.max(0, phaiThu - (hs.da_thu || 0) - canThu);
       let phieu = null;
       if (canThu > 0) {
         if (!soPhieu) soPhieu = await soPhieuTiep(new mssql.Request(tx));
         const ins = await new mssql.Request(tx)
           .input("sp", mssql.VarChar(30), soPhieu).input("id", mssql.Int, hid).input("st", mssql.Int, canThu)
-          .input("gc", mssql.NVarChar(500), `Đợt ${dot.ma_dot}`).input("ng", mssql.NVarChar(255), nguoi || null)
-          .query(`INSERT INTO ${PHIEU_TABLE}(so_phieu, ho_so_id, so_tien, hinh_thuc, ghi_chu, nguoi_thu)
+          .input("gc", mssql.NVarChar(500), `Đợt ${dot.ma_dot} — ${tenCacKhoan(Object.keys(chiTiet))}`).input("ng", mssql.NVarChar(255), nguoi || null)
+          .input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify(chiTiet))
+          .query(`INSERT INTO ${PHIEU_TABLE}(so_phieu, ho_so_id, so_tien, hinh_thuc, ghi_chu, nguoi_thu, chi_tiet)
                   OUTPUT INSERTED.id, INSERTED.ho_so_id, INSERTED.so_phieu, INSERTED.so_tien, INSERTED.hinh_thuc, INSERTED.ghi_chu, INSERTED.nguoi_thu,
                          CONVERT(varchar(19), INSERTED.created_at, 120) AS created_at
-                  VALUES (@sp, @id, @st, 'tien_mat', @gc, @ng)`);
-        phieu = ins.recordset[0];
+                  VALUES (@sp, @id, @st, 'tien_mat', @gc, @ng, @ct)`);
+        phieu = { ...ins.recordset[0], chi_tiet: chiTiet };
       }
+      const moTaNo = KHOAN_THU.filter((k) => !chiTiet[k] && no[k] > 0).map((k) => `${TEN_KHOAN[k]} ${no[k].toLocaleString("vi-VN")} đ`);
       await log(hid, "kt_duyet_thu",
-        `Kế toán duyệt thu (đợt ${dot.ma_dot}) — phải thu ${phaiThu.toLocaleString("vi-VN")} đ${phieu ? `, phiếu ${phieu.so_phieu}` : ""}. Dữ liệu hồ sơ đã khoá`,
+        `Kế toán duyệt thu (đợt ${dot.ma_dot}) — phải thu ${phaiThu.toLocaleString("vi-VN")} đ${phieu ? `, thu ${canThu.toLocaleString("vi-VN")} đ (${tenCacKhoan(Object.keys(chiTiet))}) phiếu ${phieu.so_phieu}` : ""}`
+          + `${conNo > 0 ? `, còn nợ ${conNo.toLocaleString("vi-VN")} đ${moTaNo.length ? ` (${moTaNo.join(", ")})` : ""} -> công nợ` : ""}. Dữ liệu hồ sơ đã khoá`,
         nguoi, { soTien: phieu?.so_tien ?? null });
-      out.push({ id: hid, phieu });
+      out.push({ id: hid, phieu, con_no: conNo });
     }
     return out;
   });
@@ -626,9 +733,11 @@ async function duyetDot(id, body = {}, nguoi) {
           created_at: coPhieu[0].phieu.created_at,
           nguoi_thu: coPhieu[0].phieu.nguoi_thu,
           so_tien: coPhieu.reduce((s, x) => s + x.phieu.so_tien, 0),
+          khoan: KHOAN_THU.filter((k) => coPhieu.some((x) => x.phieu.chi_tiet?.[k])).map((k) => TEN_KHOAN[k]),
           ho_so: coPhieu.map((x) => ({ ...x.ho_so, so_tien_thu: x.phieu.so_tien })),
         }
       : null,
+    con_no: ketQua.reduce((t, k) => t + (k.con_no || 0), 0),
   };
 }
 

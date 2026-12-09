@@ -24,6 +24,23 @@ const TS_TABLE = "ho_so_tiep_sinh";
 const DT_TABLE = "ho_so_dao_tao";
 const TABLE = "ho_so_hoc_vien";
 const DT_ID_BAT_DAU = 100000000; // id hồ sơ Đào tạo tách dải riêng -> không trùng id hồ sơ Tiếp sinh (phiếu thu, lịch sử... nối theo id)
+// Bảng giá theo thời gian áp dụng (Kế toán cài đặt): mỗi dòng 1 biểu giá từ tu_ngay đến den_ngay (NULL = chưa có thời hạn).
+// Mô tô và ô tô cấu hình riêng (cột loai), mỗi loại có chuỗi thời gian riêng.
+const BANG_GIA_TABLE = "bang_gia_hoc_phi";
+const GIA_COLS = ["gia_a1", "gia_a_con_tay", "gia_a_tay_ga", "gia_b1", "gia_b2", "gia_c1", "phi_kham_suc_khoe", "giam_tru_gplx"];
+const GIA_THEO_LOAI = {
+  moto: ["gia_a1", "gia_a_con_tay", "gia_a_tay_ga", "phi_kham_suc_khoe", "giam_tru_gplx"],
+  oto: ["gia_b1", "gia_b2", "gia_c1", "phi_kham_suc_khoe"],
+};
+const LOAI_GIA = { moto: "mô tô", oto: "ô tô" };
+// Các khoản thu của 1 hạng: Học phí + Phí SK + Phí SH + Phí GPLX + Phí khác = Phải thu (bật / tắt từng khoản theo biểu giá)
+// Phí SK chỉ thu khi học viên khám theo lịch trung tâm.
+const KHOAN_THU = ["hoc_phi", "phi_sk", "phi_sh", "phi_gplx", "phi_khac"];
+const TEN_KHOAN = { hoc_phi: "Học phí", phi_sk: "Phí SK", phi_sh: "Phí SH", phi_gplx: "Phí GPLX", phi_khac: "Phí khác" };
+const HANG_THEO_LOAI = { moto: ["gia_a1", "gia_a_con_tay", "gia_a_tay_ga"], oto: ["gia_b1", "gia_b2", "gia_c1"] };
+const TEN_HANG_GIA = { gia_a1: "A1", gia_a_con_tay: "A côn tay", gia_a_tay_ga: "A tay ga", gia_b1: "B1", gia_b2: "B2", gia_c1: "C1" };
+const LS_BANG_GIA_TABLE = "bang_gia_hoc_phi_lich_su";
+const KEY_OTO = ["gia_b1", "gia_b2", "gia_c1"];
 const LOG_TABLE = "ho_so_tiep_sinh_log";
 const CFG_TABLE = "tiep_sinh_cau_hinh";
 // Danh sách đầu mối tuyển sinh chuẩn (NV tiếp sinh đã nhập) — để gợi ý lần sau
@@ -271,6 +288,7 @@ function ensureTables() {
     `);
     await doiMaHoSoCu(pool);
     await taoBangDaoTao(pool);
+    await taoBangGia(pool);
   })().catch((err) => {
     _initPromise = null;
     throw err;
@@ -364,6 +382,77 @@ async function taoBangDaoTao(pool) {
     IF IDENT_CURRENT('${DT_TABLE}') < ${DT_ID_BAT_DAU} DBCC CHECKIDENT ('${DT_TABLE}', RESEED, ${DT_ID_BAT_DAU - 1}) WITH NO_INFOMSGS;`);
   const daChuyen = r.recordset?.[0]?.n;
   if (daChuyen) console.log(`[tiepSinh] Chuyển ${daChuyen} hồ sơ nhập DS hàng loạt sang bảng ${DT_TABLE}`);
+}
+
+/** Bảng giá có thời gian áp dụng; lần đầu chuyển giá đang cài trong Cấu hình sang làm biểu giá đầu tiên */
+async function taoBangGia(pool) {
+  await pool.request().query(`
+    IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${BANG_GIA_TABLE}')
+    BEGIN
+      CREATE TABLE ${BANG_GIA_TABLE} (
+        id INT IDENTITY(1,1) PRIMARY KEY,
+        tu_ngay DATE NOT NULL,
+        den_ngay DATE NULL,
+        ${GIA_COLS.map((k) => `${k} INT NULL`).join(", ")},
+        ghi_chu NVARCHAR(500) NULL,
+        nguoi_tao NVARCHAR(255) NULL,
+        created_at DATETIME NOT NULL DEFAULT GETDATE(),
+        nguoi_sua NVARCHAR(255) NULL,
+        updated_at DATETIME NULL
+      );
+      CREATE INDEX IX_${BANG_GIA_TABLE}_tu_ngay ON ${BANG_GIA_TABLE}(tu_ngay);
+    END
+    IF COL_LENGTH('${BANG_GIA_TABLE}', 'loai') IS NULL
+      ALTER TABLE ${BANG_GIA_TABLE} ADD loai VARCHAR(10) NOT NULL CONSTRAINT DF_${BANG_GIA_TABLE}_loai DEFAULT 'moto';
+    -- chi tiết khoản thu theo hạng (JSON): { khoan: [...bật], hang: { gia_a1: { hoc_phi, phi_sk, phi_sh, phi_gplx, phi_khac } }, giam_tru_gplx }
+    IF COL_LENGTH('${BANG_GIA_TABLE}', 'chi_tiet') IS NULL ALTER TABLE ${BANG_GIA_TABLE} ADD chi_tiet NVARCHAR(MAX) NULL;
+    IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${LS_BANG_GIA_TABLE}')
+    BEGIN
+      CREATE TABLE ${LS_BANG_GIA_TABLE} (
+        id INT IDENTITY(1,1) PRIMARY KEY,
+        bang_gia_id INT NULL,
+        loai VARCHAR(10) NOT NULL,
+        hanh_dong VARCHAR(20) NOT NULL,
+        noi_dung NVARCHAR(MAX) NULL,
+        nguoi NVARCHAR(255) NULL,
+        created_at DATETIME NOT NULL DEFAULT GETDATE()
+      );
+      CREATE INDEX IX_${LS_BANG_GIA_TABLE}_loai ON ${LS_BANG_GIA_TABLE}(loai, id);
+    END`);
+  // Trước đây 1 bảng chung: giá ô tô đã nhập trong biểu giá mô tô -> tách thành biểu giá ô tô cùng thời gian
+  await pool.request().query(`
+    IF NOT EXISTS (SELECT 1 FROM ${BANG_GIA_TABLE} WHERE loai = 'oto')
+    BEGIN
+      INSERT INTO ${BANG_GIA_TABLE} (loai, tu_ngay, den_ngay, gia_b1, gia_b2, gia_c1, phi_kham_suc_khoe, ghi_chu, nguoi_tao)
+      SELECT 'oto', tu_ngay, den_ngay, gia_b1, gia_b2, gia_c1, phi_kham_suc_khoe, ghi_chu, nguoi_tao FROM ${BANG_GIA_TABLE}
+      WHERE loai = 'moto' AND (gia_b1 IS NOT NULL OR gia_b2 IS NOT NULL OR gia_c1 IS NOT NULL);
+      UPDATE ${BANG_GIA_TABLE} SET gia_b1 = NULL, gia_b2 = NULL, gia_c1 = NULL WHERE loai = 'moto';
+    END`);
+  // Biểu giá kiểu cũ (chỉ học phí + phí khám) -> chuyển sang chi tiết khoản thu
+  const cuChuaCt = (await pool.request().query(`SELECT * FROM ${BANG_GIA_TABLE} WHERE chi_tiet IS NULL`)).recordset;
+  for (const b of cuChuaCt) {
+    await pool.request().input("id", mssql.Int, b.id).input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify(chiTietBangGia(b)))
+      .query(`UPDATE ${BANG_GIA_TABLE} SET chi_tiet = @ct WHERE id = @id`);
+  }
+  const co = (await pool.request().query(`SELECT COUNT(*) AS n FROM ${BANG_GIA_TABLE}`)).recordset[0].n;
+  if (co) return;
+  const cu = Object.fromEntries((await pool.request().query(`SELECT khoa, gia_tri FROM ${CFG_TABLE}`)).recordset.map((x) => [x.khoa, x.gia_tri]));
+  for (const [loai, cols] of Object.entries(GIA_THEO_LOAI)) {
+    const gia = Object.fromEntries(cols.map((k) => [k, soTien(cu[k])]));
+    if (!cols.filter((k) => k !== "phi_kham_suc_khoe").some((k) => gia[k] !== null)) continue;
+    // áp dụng từ ngày hồ sơ cũ nhất -> mọi hồ sơ đang có vẫn tính đúng giá cũ
+    const req = pool.request().input("loai", mssql.VarChar(10), loai);
+    cols.forEach((k) => req.input(k, mssql.Int, gia[k]));
+    await req.query(`
+      DECLARE @tu DATE = ISNULL((SELECT MIN(CAST(COALESCE(thoi_gian_khai, created_at) AS DATE)) FROM ${TABLE}), CAST(GETDATE() AS DATE));
+      INSERT INTO ${BANG_GIA_TABLE} (loai, tu_ngay, ${cols.join(", ")}, ghi_chu, nguoi_tao)
+      VALUES (@loai, @tu, ${cols.map((k) => `@${k}`).join(", ")}, N'Chuyển từ bảng giá trong Cấu hình tiếp sinh', N'Hệ thống');`);
+  }
+  for (const b of (await pool.request().query(`SELECT * FROM ${BANG_GIA_TABLE} WHERE chi_tiet IS NULL`)).recordset) {
+    await pool.request().input("id", mssql.Int, b.id).input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify(chiTietBangGia(b)))
+      .query(`UPDATE ${BANG_GIA_TABLE} SET chi_tiet = @ct WHERE id = @id`);
+  }
+  console.log("[tiepSinh] Tạo biểu giá đầu tiên từ Cấu hình");
 }
 
 /**
@@ -562,7 +651,7 @@ const selectCols = (bang = TABLE) => `
   CONVERT(varchar(10), ngay_cap_cccd, 23) AS ngay_cap_cccd,
   noi_cap, dien_thoai, email, dia_chi, noi_o_hien_tai, quoc_tich,
   hang, khoa_hoc, dia_diem_hoc, dau_moi, ghi_chu, nguon, nguon_ref,
-  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa,
+  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id,
   CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
   gplx_hang, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, can_bo_sung_sau,
   CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
@@ -945,7 +1034,7 @@ async function danhDauVaoKhoa(pool, id, nguoi) {
   await addLog(pool, id, "nhap_vao_khoa", "Đưa vào danh sách Vào khóa (nhập DS hàng loạt)", nguoi);
 }
 
-async function update(id, body = {}, nguoi = null) {
+async function update(id, body = {}, nguoi = null, { giuTrangThai = false } = {}) {
   await ensureTables();
   const pool = await connectSQL();
   const current = await getById(id);
@@ -967,7 +1056,7 @@ async function update(id, body = {}, nguoi = null) {
     extra.push("da_doi_chieu_cccd = @dc");
   }
   // Sửa hồ sơ đã duyệt => phải duyệt lại
-  if (changed && [TRANG_THAI.DA_DUYET, TRANG_THAI.DA_IN].includes(current.trang_thai) && !current.can_bo_sung_sau) {
+  if (!giuTrangThai && changed && [TRANG_THAI.DA_DUYET, TRANG_THAI.DA_IN].includes(current.trang_thai) && !current.can_bo_sung_sau) {
     extra.push(`trang_thai = '${TRANG_THAI.CHO_DUYET}'`, "duyet_at = NULL", "nguoi_duyet = NULL");
   }
   if (extra.length) {
@@ -1101,14 +1190,23 @@ async function danhDauIn(id, nguoi = null) {
   return getById(id, { withAnh: true });
 }
 
-async function remove(id, nguoi = null) {
+async function remove(id, nguoi = null, { tuCtv = false } = {}) {
   await ensureTables();
   const pool = await connectSQL();
   const current = await getById(id);
-  chanKhoaKeToan(current);
   if (!current) throw httpError(404, "Không tìm thấy hồ sơ");
-  if (current.trang_thai === TRANG_THAI.DA_IN) throw httpError(400, "Không xoá được hồ sơ đã in");
-  if (current.kt_duyet_at || current.nop_kt_at) throw httpError(400, "Hồ sơ đã nộp / đã thu ở kế toán, không xoá được");
+  chanKhoaKeToan(current);
+  if (tuCtv) {
+    // Quản lý CTV: xoá được cả hồ sơ đã gửi kế toán (rút khỏi đợt) nếu kế toán chưa duyệt / chưa thu đồng nào và chưa vào lớp
+    if (current.kt_duyet_at) throw httpError(400, "Kế toán đã duyệt thu — không xoá được");
+    if (current.lop_id) throw httpError(400, "Học viên đang trong lớp — bỏ khỏi lớp trước khi xoá");
+    const pt = await pool.request().input("id", mssql.Int, Number(id))
+      .query(`SELECT CASE WHEN OBJECT_ID('phieu_thu_tiep_sinh') IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM phieu_thu_tiep_sinh WHERE ho_so_id = @id) END AS n`);
+    if (pt.recordset[0].n) throw httpError(400, "Kế toán đã có phiếu thu — không xoá được");
+  } else {
+    if (current.trang_thai === TRANG_THAI.DA_IN) throw httpError(400, "Không xoá được hồ sơ đã in");
+    if (current.kt_duyet_at || current.nop_kt_at) throw httpError(400, "Hồ sơ đã nộp / đã thu ở kế toán, không xoá được");
+  }
   if (current.tien_duoc_chuyen > 0) throw httpError(400, "Hồ sơ đang nhận tiền chuyển từ HV khác, không xoá được");
   const duLieu = { ...current };
   delete duLieu.thieu_truong;
@@ -1135,6 +1233,42 @@ async function remove(id, nguoi = null) {
   return { id: Number(id) };
 }
 
+// ─── Quản lý CTV: sửa / xoá học viên ─────────────────────
+const SUA_CTV = ["ho_ten", "ngay_sinh", "gioi_tinh", "cccd", "dien_thoai", "dia_chi", "loai_hinh", "kham_suc_khoe", "gplx_hang", "ghi_chu"];
+
+/** Sửa thông tin học viên ở màn Quản lý CTV (không đưa hồ sơ về "chờ duyệt") */
+async function suaHocVienCtv(id, body = {}, nguoi = null) {
+  const data = Object.fromEntries(SUA_CTV.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+  if (!Object.keys(data).length) throw httpError(400, "Không có gì để cập nhật");
+  if (data.ho_ten !== undefined && !String(data.ho_ten || "").trim()) throw httpError(400, "Họ tên không được để trống");
+  if (data.cccd && !/^\d{9,12}$/.test(String(data.cccd).replace(/\s+/g, ""))) throw httpError(400, "CCCD phải gồm 9–12 chữ số");
+  const current = await getById(id);
+  if (!current) throw httpError(404, "Không tìm thấy học viên");
+  if (data.loai_hinh !== undefined && data.loai_hinh !== current.loai_hinh && current.lop_id) {
+    throw httpError(400, "Học viên đang trong lớp — bỏ khỏi lớp trước khi đổi hạng");
+  }
+  return update(id, data, nguoi, { giuTrangThai: true });
+}
+
+/** Xoá học viên ở màn Quản lý CTV -> { da_xoa: [id], loi: ["Tên: lý do"] } */
+async function xoaHocVienCtv(ids = [], nguoi = null) {
+  const list = [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter(Number.isInteger))];
+  if (!list.length) throw httpError(400, "Chưa chọn học viên");
+  const daXoa = [];
+  const loi = [];
+  for (const id of list) {
+    try {
+      await remove(id, nguoi, { tuCtv: true });
+      daXoa.push(id);
+    } catch (e) {
+      const hs = await getById(id).catch(() => null);
+      loi.push(`${hs?.ho_ten || `#${id}`}: ${e.message}`);
+    }
+  }
+  if (!daXoa.length) throw httpError(400, `Không xoá được: ${loi.join("; ")}`);
+  return { da_xoa: daXoa, loi };
+}
+
 // ─── Nghiệp vụ sau duyệt: chuyển học phí / chuyển hạng / chuyển phí khám / bỏ học ───
 // Chưa có kế toán: "phải thu" = giá theo bảng giá (hoặc nhập tay). Tiền HV khác chuyển sang
 // được cộng dồn vào tien_duoc_chuyen -> Còn phải thu = Phải thu − tien_duoc_chuyen.
@@ -1159,19 +1293,66 @@ const soTien = (v) => {
 };
 const vnd = (n) => `${Number(n || 0).toLocaleString("vi-VN")} đ`;
 
+/** Biểu giá áp dụng cho ngày (yyyy-mm-dd) -> { gia_a1, ..., bang_gia_id } (giá null = chưa có biểu giá cho ngày đó) */
+function giaTheoNgay(cfg, ngay, loai = "moto") {
+  if (!cfg?.bang_gia) return { ...(cfg || {}), chi_tiet: chiTietBangGia(cfg || {}) }; // cấu hình cũ không kèm bảng giá
+  const d = String(ngay || todayStr()).slice(0, 10);
+  const bg = cfg.bang_gia.find((b) => b.loai === loai && b.tu_ngay <= d && (!b.den_ngay || b.den_ngay >= d));
+  return {
+    ...Object.fromEntries(GIA_THEO_LOAI[loai].map((k) => [k, bg?.[k] ?? null])),
+    bang_gia_id: bg?.id ?? null,
+    chi_tiet: bg ? bg.chi_tiet || chiTietBangGia(bg) : null,
+  };
+}
+
+/** chi_tiet của biểu giá (JSON) hoặc dựng từ cột cũ: học phí = gia_*, phí SK = phi_kham_suc_khoe */
+function chiTietBangGia(b = {}) {
+  let ct = b.chi_tiet;
+  if (typeof ct === "string") {
+    try { ct = JSON.parse(ct); } catch { ct = null; }
+  }
+  if (ct && Array.isArray(ct.khoan) && ct.hang) return ct;
+  const hang = {};
+  for (const h of Object.values(HANG_THEO_LOAI).flat()) {
+    hang[h] = { hoc_phi: soTien(b[h]), phi_sk: soTien(b.phi_kham_suc_khoe), phi_sh: null, phi_gplx: null, phi_khac: null };
+  }
+  return { khoan: ["hoc_phi", "phi_sk"], hang, giam_tru_gplx: soTien(b.giam_tru_gplx) };
+}
+
+/** Các khoản của 1 hạng trong biểu giá -> { bat: [...], hoc_phi, phi_sk, phi_sh, phi_gplx, phi_khac } (null hết = chưa có biểu giá) */
+function khoanCua(g, key) {
+  const ct = g?.chi_tiet;
+  if (!ct || !key) return { bat: [], hoc_phi: null, phi_sk: null, phi_sh: null, phi_gplx: null, phi_khac: null, khong_co: true };
+  return { bat: ct.khoan, ...Object.fromEntries(KHOAN_THU.map((k) => [k, ct.hang?.[key]?.[k] ?? null])) };
+}
+/** Hồ sơ học ô tô hay mô tô -> bảng giá tương ứng */
+const loaiGiaHoSo = (hs) => (KEY_OTO.includes(GIA_KEY[hs?.loai_hinh]) || laHangOTo(hs?.hang) ? "oto" : "moto");
+/** Giá tính theo ngày học viên khai hồ sơ (chưa có -> hôm nay), theo bảng giá mô tô / ô tô */
+const giaHoSo = (cfg, hs) => giaTheoNgay(cfg, hs?.thoi_gian_khai || hs?.created_at, loaiGiaHoSo(hs));
+
 /** Giống tinhPhaiThu ở FE -> { tong, hocPhi, phiKham } (null = chưa có giá) */
 function tinhPhaiThu(hs, cfg) {
+  const g = giaHoSo(cfg, hs);
   const key = GIA_KEY[hs.loai_hinh];
-  const giaGoc = key ? soTien(cfg[key]) : null;
+  const k = khoanCua(g, key);
+  const bat = (x) => k.bat.includes(x);
+  // Học phí tắt -> 0; bật mà hạng chưa có giá -> null (chưa có giá)
+  const giaGoc = k.khong_co ? null : bat("hoc_phi") ? k.hoc_phi : 0;
   // HV mô tô đã có GPLX ô tô -> giảm trừ học phí (không áp dụng cho học viên học ô tô)
-  const giamTru = hs.gplx_hang && !laHangOTo(hs.hang || normalizeHang(hs.loai_hinh)) ? soTien(cfg.giam_tru_gplx) || 0 : 0;
+  const giamTru = hs.gplx_hang && !laHangOTo(hs.hang || normalizeHang(hs.loai_hinh)) ? soTien(g.chi_tiet?.giam_tru_gplx ?? g.giam_tru_gplx) || 0 : 0;
   const hocPhi = giaGoc === null ? null : Math.max(0, giaGoc - giamTru);
-  const phiKham = hs.kham_suc_khoe === KHAM_TRUNG_TAM ? soTien(cfg.phi_kham_suc_khoe) : 0;
+  // Phí SK chỉ thu khi khám theo lịch trung tâm; các khoản khác bật mà để trống = 0
+  const phiKham = hs.kham_suc_khoe === KHAM_TRUNG_TAM && bat("phi_sk") ? k.phi_sk ?? 0 : 0;
+  const phiSh = bat("phi_sh") ? k.phi_sh || 0 : 0;
+  const phiGplx = bat("phi_gplx") ? k.phi_gplx || 0 : 0;
+  const phiKhac = bat("phi_khac") ? k.phi_khac || 0 : 0;
+  const phiThem = phiSh + phiGplx + phiKhac;
+  const chiTiet = { phiSh, phiGplx, phiKhac, khoanBat: k.bat };
   const nhapTay = soTien(hs.tong_thu);
   if (nhapTay !== null) {
-    return { tong: nhapTay, hocPhi: phiKham !== null ? Math.max(0, nhapTay - phiKham) : hocPhi, phiKham };
+    return { tong: nhapTay, hocPhi: Math.max(0, nhapTay - phiKham - phiThem), phiKham, ...chiTiet };
   }
-  return { tong: hocPhi === null || phiKham === null ? null : hocPhi + phiKham, hocPhi, phiKham };
+  return { tong: hocPhi === null ? null : hocPhi + phiKham + phiThem, hocPhi, phiKham, ...chiTiet };
 }
 
 /** HV đã có trong danh sách học viên của khoá (theo CCCD) -> mã khoá | null */
@@ -1259,7 +1440,7 @@ async function chuyenHocPhi(id, body = {}, nguoi = null) {
 
   const cfg = await getCauHinh();
   const soTienChuyen = soTien(body.so_tien) ?? tinhPhaiThu(a, cfg).hocPhi;
-  if (!soTienChuyen) throw httpError(400, "Chưa xác định được học phí (kiểm tra bảng giá trong Cấu hình)");
+  if (!soTienChuyen) throw httpError(400, "Chưa xác định được học phí (kiểm tra bảng giá ở Phòng Kế toán)");
   const gc = ghiChuThem(body);
 
   await trongGiaoDich(async (tx, log) => {
@@ -1285,7 +1466,7 @@ async function chuyenHang(id, body = {}, nguoi = null) {
   const cfg = await getCauHinh();
   const cu = tinhPhaiThu(a, cfg).tong;
   const sau = tinhPhaiThu({ ...a, loai_hinh: moi, tong_thu: null }, cfg).tong;
-  if (cu === null || sau === null) throw httpError(400, "Chưa có giá của hạng cũ/mới (vào Cấu hình để nhập bảng giá)");
+  if (cu === null || sau === null) throw httpError(400, "Chưa có giá của hạng cũ/mới (Kế toán cài đặt bảng giá)");
   const chenh = sau - cu;
   const ketQua =
     chenh < 0 ? `dư ${vnd(-chenh)} (hoàn lại hoặc chuyển cho HV khác)` : chenh > 0 ? `thu thêm ${vnd(chenh)}` : "không chênh lệch";
@@ -1314,8 +1495,8 @@ async function chuyenPhiKham(id, body = {}, nguoi = null) {
   if (a.kt_thu_at) throw httpError(423, "Kế toán đã thu — không đổi khám sức khoẻ được");
   if (a.kham_suc_khoe !== KHAM_TRUNG_TAM) throw httpError(400, "Học viên không đóng phí khám sức khoẻ tại trung tâm");
   const cfg = await getCauHinh();
-  const phi = soTien(cfg.phi_kham_suc_khoe);
-  if (!phi) throw httpError(400, "Chưa có phí khám sức khoẻ trong Cấu hình");
+  const phi = tinhPhaiThu(a, cfg).phiKham;
+  if (!phi) throw httpError(400, "Chưa có phí khám sức khoẻ trong bảng giá (Kế toán cài đặt)");
   const b = body.hinh_thuc === "hoan" ? null : await nguoiNhanHopLe(id, body.den_id);
   const gc = ghiChuThem(body);
 
@@ -1376,7 +1557,7 @@ async function boHoc(id, body = {}, nguoi = null) {
 
 // ─── Nộp kế toán ─────────────────────────────────────
 // Hồ sơ đủ điều kiện = đã duyệt (đã thu tiền), chưa gửi kế toán. Ngày đóng tiền = thời điểm duyệt.
-const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, chiet_khau, gplx_hang,
+const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, chiet_khau, gplx_hang,
   can_bo_sung_sau, ly_do_bo_sung, trang_thai, nguoi_duyet, cccd, dien_thoai, dau_moi,
   ly_do_bo_hoc, bo_hoc_dot, bo_hoc_so_tien_cu, CONVERT(varchar(19), kt_bo_hoc_at, 120) AS kt_bo_hoc_at,
   CAST(CASE WHEN nop_kt_at IS NULL THEN 0 ELSE 1 END AS BIT) AS da_gui_kt,
@@ -1386,12 +1567,25 @@ const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, hang, loai_hinh, kham_suc_khoe, to
 function rowNopKt(hs, cfg) {
   const daDuyet = DA_DUYET_XONG.includes(hs.trang_thai);
   const t = tinhPhaiThu(hs, cfg);
-  const giaGoc = soTien(cfg[GIA_KEY[hs.loai_hinh]]);
+  const kGoc = khoanCua(giaHoSo(cfg, hs), GIA_KEY[hs.loai_hinh]);
+  const giaGoc = kGoc.khong_co ? null : kGoc.bat.includes("hoc_phi") ? kGoc.hoc_phi : 0;
   const chietKhau = Number(hs.chiet_khau) || 0;
   const boHoc = hs.trang_thai === TRANG_THAI.BO_HOC;
   const tinh = t.tong === null ? null : Math.max(0, t.tong - (Number(hs.tien_duoc_chuyen) || 0) - chietKhau);
   // Bỏ học -> phải thu về 0 (báo cáo không cộng); số tiền cũ lưu ở bo_hoc_so_tien_cu
   const soTienThu = boHoc ? 0 : tinh;
+  // Phải thu tách theo khoản (tổng = so_tien): tiền được chuyển + chiết khấu trừ vào học phí trước, rồi lần lượt các khoản sau
+  let khoanTien = null;
+  if (soTienThu !== null) {
+    const goc = { hoc_phi: t.hocPhi || 0, phi_sk: t.phiKham || 0, phi_sh: t.phiSh || 0, phi_gplx: t.phiGplx || 0, phi_khac: t.phiKhac || 0 };
+    let tru = boHoc ? Infinity : (Number(hs.tien_duoc_chuyen) || 0) + chietKhau;
+    khoanTien = {};
+    for (const k of KHOAN_THU) {
+      const d = Math.min(goc[k], tru);
+      khoanTien[k] = goc[k] - d;
+      tru -= d;
+    }
+  }
   return {
     id: hs.id,
     ma_ho_so: hs.ma_ho_so,
@@ -1411,6 +1605,10 @@ function rowNopKt(hs, cfg) {
     gia_goc: giaGoc,
     giam_tru: giaGoc !== null && t.hocPhi !== null && soTien(hs.tong_thu) === null ? giaGoc - t.hocPhi : 0,
     phi_kham: t.phiKham,
+    phi_sh: t.phiSh,
+    phi_gplx: t.phiGplx,
+    phi_khac: t.phiKhac,
+    khoan_tien: khoanTien,
     duoc_chuyen: Number(hs.tien_duoc_chuyen) || 0,
     chiet_khau: chietKhau,
     nhap_tay: soTien(hs.tong_thu),
@@ -1610,10 +1808,6 @@ async function xoaDauMoi(ten) {
 // ─── Cấu hình ─────────────────────────────────────
 const CFG_KEYS = [
   "google_form_url", "spreadsheet_id", "gid", "dia_diem_hoc_mac_dinh", "apps_script_url", "apps_script_key",
-  // bảng giá (VNĐ) theo loại hình học + phí khám sức khoẻ theo lịch trung tâm
-  "gia_a1", "gia_a_con_tay", "gia_a_tay_ga", "gia_b1", "gia_b2", "gia_c1", "phi_kham_suc_khoe",
-  // giảm trừ học phí khi HV đã có GPLX ô tô
-  "giam_tru_gplx",
 ];
 
 async function getCauHinh() {
@@ -1622,7 +1816,253 @@ async function getCauHinh() {
   const r = await pool.request().query(`SELECT khoa, gia_tri FROM ${CFG_TABLE}`);
   const cfg = Object.fromEntries(CFG_KEYS.map((k) => [k, ""]));
   for (const row of r.recordset) if (CFG_KEYS.includes(row.khoa)) cfg[row.khoa] = row.gia_tri || "";
+  // Bảng giá do Kế toán cài đặt: gia_* = biểu giá đang áp dụng hôm nay; bang_gia = mọi biểu giá (tính theo ngày khai hồ sơ)
+  cfg.bang_gia = await docBangGia(pool);
+  const homNay = { ...giaTheoNgay(cfg, todayStr(), "oto"), ...giaTheoNgay(cfg, todayStr(), "moto") }; // phí khám: theo mô tô
+  for (const k of GIA_COLS) cfg[k] = homNay[k] === null || homNay[k] === undefined ? "" : String(homNay[k]);
   return cfg;
+}
+
+async function docBangGia(pool) {
+  const r = await pool.request().query(`
+    SELECT id, loai, CONVERT(varchar(10), tu_ngay, 23) AS tu_ngay, CONVERT(varchar(10), den_ngay, 23) AS den_ngay, ${GIA_COLS.join(", ")}, chi_tiet,
+      ghi_chu, nguoi_tao, CONVERT(varchar(19), created_at, 120) AS created_at, nguoi_sua, CONVERT(varchar(19), updated_at, 120) AS updated_at
+    FROM ${BANG_GIA_TABLE} ORDER BY loai, tu_ngay, id`);
+  return r.recordset.map((b) => ({ ...b, chi_tiet: chiTietBangGia(b) }));
+}
+
+// ─── Bảng giá (chỉ Phòng Kế toán cài đặt) ─────────────────────
+const congNgay = (iso, n) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+const ngayVn = (iso) => (iso ? iso.split("-").reverse().join("/") : "");
+const tienVn = (n) => (n === null || n === undefined ? "trống" : `${Number(n).toLocaleString("vi-VN")}đ`);
+const thoiGianBg = (b) => `${ngayVn(b.tu_ngay)} → ${b.den_ngay ? ngayVn(b.den_ngay) : "chưa có thời hạn"}`;
+
+const chonLoai = (v) => {
+  if (!GIA_THEO_LOAI[v]) throw httpError(400, "Loại bảng giá không hợp lệ (mô tô / ô tô)");
+  return v;
+};
+
+/** Đọc body: các khoản bật + giá từng khoản theo hạng (+ giảm trừ GPLX với mô tô) */
+function docGiaBody(body = {}, loai = "moto", cu = null) {
+  const so = (v, ten) => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = soTien(v);
+    if (n === null || !Number.isFinite(n) || n > 2000000000) throw httpError(400, `Số tiền không hợp lệ: ${ten}`);
+    return n;
+  };
+  const khoan = Array.isArray(body.khoan) ? KHOAN_THU.filter((k) => body.khoan.includes(k)) : cu?.khoan || ["hoc_phi", "phi_sk"];
+  if (!khoan.length) throw httpError(400, "Phải bật ít nhất 1 khoản thu");
+  const hang = {};
+  for (const h of HANG_THEO_LOAI[loai]) {
+    const vao = body.hang?.[h];
+    hang[h] = Object.fromEntries(KHOAN_THU.map((k) => [k, vao && vao[k] !== undefined ? so(vao[k], `${TEN_HANG_GIA[h]} · ${TEN_KHOAN[k]}`) : cu?.hang?.[h]?.[k] ?? null]));
+  }
+  if (!HANG_THEO_LOAI[loai].some((h) => khoan.some((k) => hang[h][k] !== null))) throw httpError(400, "Chưa nhập giá nào");
+  const giamTru = loai === "moto"
+    ? body.giam_tru_gplx !== undefined ? so(body.giam_tru_gplx, "Giảm trừ GPLX") : cu?.giam_tru_gplx ?? null
+    : null;
+  return { khoan, hang, giam_tru_gplx: giamTru };
+}
+
+/** Giá trị ghi vào cột: chi_tiet (JSON) + cột cũ gia_* = học phí, phi_kham_suc_khoe = phí SK hạng đầu (tương thích) */
+function cotBangGia(ct, loai) {
+  const cot = Object.fromEntries(GIA_COLS.map((k) => [k, null]));
+  for (const h of HANG_THEO_LOAI[loai]) cot[h] = ct.khoan.includes("hoc_phi") ? ct.hang[h].hoc_phi : null;
+  cot.phi_kham_suc_khoe = ct.khoan.includes("phi_sk") ? HANG_THEO_LOAI[loai].map((h) => ct.hang[h].phi_sk).find((v) => v !== null) ?? null : null;
+  cot.giam_tru_gplx = ct.giam_tru_gplx;
+  return cot;
+}
+
+/** Mô tả 1 biểu giá: "A1 = 800.000đ (Học phí 620.000đ + Phí SK 180.000đ); ..." */
+function moTaBangGia(b) {
+  const ct = b.chi_tiet;
+  const phan = HANG_THEO_LOAI[b.loai].map((h) => {
+    const k = khoanCua({ chi_tiet: ct }, h);
+    if (k.hoc_phi === null && ct.khoan.includes("hoc_phi")) return `${TEN_HANG_GIA[h]}: chưa có giá`;
+    const ds = ct.khoan.map((x) => `${TEN_KHOAN[x]} ${tienVn(k[x] || 0)}`);
+    return `${TEN_HANG_GIA[h]} = ${tienVn(ct.khoan.reduce((s, x) => s + (k[x] || 0), 0))} (${ds.join(" + ")})`;
+  });
+  if (b.loai === "moto" && ct.giam_tru_gplx) phan.push(`Giảm trừ GPLX ${tienVn(ct.giam_tru_gplx)}`);
+  return phan.join("; ");
+}
+
+/** So sánh 2 biểu giá -> danh sách thay đổi (dòng chữ) */
+function soSanhBangGia(cu, moi) {
+  const ds = [];
+  if (cu.tu_ngay !== moi.tu_ngay || cu.den_ngay !== moi.den_ngay) ds.push(`Thời gian: ${thoiGianBg(cu)} ⇒ ${thoiGianBg(moi)}`);
+  const bat = moi.chi_tiet.khoan.filter((k) => !cu.chi_tiet.khoan.includes(k));
+  const tat = cu.chi_tiet.khoan.filter((k) => !moi.chi_tiet.khoan.includes(k));
+  if (bat.length) ds.push(`Bật khoản thu: ${bat.map((k) => TEN_KHOAN[k]).join(", ")}`);
+  if (tat.length) ds.push(`Tắt khoản thu: ${tat.map((k) => TEN_KHOAN[k]).join(", ")}`);
+  for (const h of HANG_THEO_LOAI[moi.loai]) {
+    for (const k of KHOAN_THU) {
+      const a = cu.chi_tiet.hang?.[h]?.[k] ?? null;
+      const b = moi.chi_tiet.hang?.[h]?.[k] ?? null;
+      if (a !== b) ds.push(`${TEN_HANG_GIA[h]} · ${TEN_KHOAN[k]}: ${tienVn(a)} → ${tienVn(b)}`);
+    }
+  }
+  if ((cu.chi_tiet.giam_tru_gplx ?? null) !== (moi.chi_tiet.giam_tru_gplx ?? null)) {
+    ds.push(`Giảm trừ GPLX: ${tienVn(cu.chi_tiet.giam_tru_gplx)} → ${tienVn(moi.chi_tiet.giam_tru_gplx)}`);
+  }
+  if ((cu.ghi_chu || "") !== (moi.ghi_chu || "")) ds.push(`Ghi chú: "${cu.ghi_chu || ""}" → "${moi.ghi_chu || ""}"`);
+  return ds;
+}
+
+async function ghiLichSuGia(tx, { bangGiaId, loai, hanhDong, noiDung, nguoi }) {
+  await new mssql.Request(tx).input("bg", mssql.Int, bangGiaId).input("loai", mssql.VarChar(10), loai).input("hd", mssql.VarChar(20), hanhDong)
+    .input("nd", mssql.NVarChar(mssql.MAX), noiDung).input("ng", mssql.NVarChar(255), nguoi || null)
+    .query(`INSERT INTO ${LS_BANG_GIA_TABLE} (bang_gia_id, loai, hanh_dong, noi_dung, nguoi) VALUES (@bg, @loai, @hd, @nd, @ng)`);
+}
+
+async function luuCotBangGia(tx, id, ct, loai, { tu, den, ghiChu, nguoi, moi = false }) {
+  const cot = cotBangGia(ct, loai);
+  const req = new mssql.Request(tx).input("tu", mssql.VarChar(10), tu).input("den", mssql.VarChar(10), den).input("loai", mssql.VarChar(10), loai)
+    .input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify(ct)).input("gc", mssql.NVarChar(500), ghiChu).input("ng", mssql.NVarChar(255), nguoi);
+  GIA_COLS.forEach((k) => req.input(k, mssql.Int, cot[k]));
+  if (moi) {
+    const r = await req.query(`INSERT INTO ${BANG_GIA_TABLE} (loai, tu_ngay, den_ngay, ${GIA_COLS.join(", ")}, chi_tiet, ghi_chu, nguoi_tao)
+      OUTPUT INSERTED.id VALUES (@loai, CONVERT(date, @tu, 23), CONVERT(date, @den, 23), ${GIA_COLS.map((k) => `@${k}`).join(", ")}, @ct, @gc, @ng)`);
+    return r.recordset[0].id;
+  }
+  await req.input("id", mssql.Int, id).query(`UPDATE ${BANG_GIA_TABLE} SET tu_ngay = CONVERT(date, @tu, 23), den_ngay = CONVERT(date, @den, 23),
+    ${GIA_COLS.map((k) => `${k} = @${k}`).join(", ")}, chi_tiet = @ct, ghi_chu = @gc, nguoi_sua = @ng, updated_at = GETDATE() WHERE id = @id`);
+  return id;
+}
+
+async function datNgayKetThuc(tx, b, den, nguoi, lyDo) {
+  await new mssql.Request(tx).input("id", mssql.Int, b.id).input("kt", mssql.VarChar(10), den).input("ng", mssql.NVarChar(255), nguoi)
+    .query(`UPDATE ${BANG_GIA_TABLE} SET den_ngay = CONVERT(date, @kt, 23), nguoi_sua = @ng, updated_at = GETDATE() WHERE id = @id`);
+  await ghiLichSuGia(tx, {
+    bangGiaId: b.id, loai: b.loai, hanhDong: "ket_thuc", nguoi,
+    noiDung: `${lyDo}: bảng giá ${thoiGianBg(b)} ⇒ ${thoiGianBg({ ...b, den_ngay: den })}`,
+  });
+}
+
+async function danhSachBangGia(query = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const all = await docBangGia(pool);
+  return { data: query.loai ? all.filter((b) => b.loai === query.loai) : all, hom_nay: todayStr() };
+}
+
+/** Lịch sử thay đổi cài đặt bảng giá (mới nhất trước) */
+async function lichSuBangGia(query = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const req = pool.request();
+  const where = [];
+  if (query.loai) {
+    req.input("loai", mssql.VarChar(10), chonLoai(query.loai));
+    where.push("loai = @loai");
+  }
+  const r = await req.query(`SELECT TOP 500 id, bang_gia_id, loai, hanh_dong, noi_dung, nguoi, CONVERT(varchar(19), created_at, 120) AS created_at
+    FROM ${LS_BANG_GIA_TABLE} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC`);
+  return { data: r.recordset };
+}
+
+/**
+ * Thêm biểu giá mới: kết thúc biểu giá hiện tại (mới nhất) vào ngày ket_thuc_cu -> biểu giá mới áp dụng từ ngày kế tiếp.
+ * Chưa có biểu giá nào -> nhập tu_ngay. den_ngay để trống = chưa có thời hạn.
+ */
+async function themBangGia(body = {}, nguoi = null) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const loai = chonLoai(body.loai || "moto");
+  const list = (await docBangGia(pool)).filter((b) => b.loai === loai);
+  const cuoi = list[list.length - 1] || null;
+  let tu;
+  let ketThucCu = null;
+  if (!cuoi) {
+    tu = toIsoDate(body.tu_ngay);
+    if (!tu) throw httpError(400, `Chọn ngày bắt đầu áp dụng bảng giá ${LOAI_GIA[loai]}`);
+  } else {
+    ketThucCu = toIsoDate(body.ket_thuc_cu) || cuoi.den_ngay;
+    if (!ketThucCu) throw httpError(400, `Chọn ngày kết thúc của bảng giá ${LOAI_GIA[loai]} hiện tại`);
+    if (ketThucCu < cuoi.tu_ngay) throw httpError(400, `Ngày kết thúc bảng giá ${LOAI_GIA[loai]} hiện tại phải từ ${ngayVn(cuoi.tu_ngay)} trở đi`);
+    tu = congNgay(ketThucCu, 1);
+  }
+  const den = toIsoDate(body.den_ngay) || null;
+  if (den && den < tu) throw httpError(400, `Ngày kết thúc phải từ ${ngayVn(tu)} trở đi`);
+  const ct = docGiaBody(body, loai);
+  const ghiChu = String(body.ghi_chu || "").trim().slice(0, 500) || null;
+  await trongGiaoDich(async (tx) => {
+    if (cuoi && cuoi.den_ngay !== ketThucCu) await datNgayKetThuc(tx, cuoi, ketThucCu, nguoi, "Kết thúc khi thêm bảng giá mới");
+    const id = await luuCotBangGia(tx, null, ct, loai, { tu, den, ghiChu, nguoi, moi: true });
+    await ghiLichSuGia(tx, {
+      bangGiaId: id, loai, hanhDong: "them", nguoi,
+      noiDung: `Thêm bảng giá ${LOAI_GIA[loai]} ${thoiGianBg({ tu_ngay: tu, den_ngay: den })}. ${moTaBangGia({ loai, chi_tiet: ct })}${ghiChu ? `. Ghi chú: ${ghiChu}` : ""}`,
+    });
+  });
+  return danhSachBangGia({ loai });
+}
+
+/** Sửa giá / khoản thu / ghi chú; thời gian chỉ sửa được ở biểu giá mới nhất (giữ liền mạch với biểu giá trước) */
+async function suaBangGia(id, body = {}, nguoi = null) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const all = await docBangGia(pool);
+  const loai = all.find((b) => b.id === Number(id))?.loai;
+  if (!loai) throw httpError(404, "Không tìm thấy bảng giá");
+  const list = all.filter((b) => b.loai === loai);
+  const i = list.findIndex((b) => b.id === Number(id));
+  const bg = list[i];
+  const laCuoi = i === list.length - 1;
+  const truoc = list[i - 1] || null;
+  const tu = body.tu_ngay !== undefined ? toIsoDate(body.tu_ngay) : bg.tu_ngay;
+  const den = body.den_ngay !== undefined ? toIsoDate(body.den_ngay) || null : bg.den_ngay;
+  if (!tu) throw httpError(400, "Chọn ngày bắt đầu áp dụng");
+  if (!laCuoi && (tu !== bg.tu_ngay || den !== bg.den_ngay)) {
+    throw httpError(400, "Chỉ sửa được thời gian áp dụng của bảng giá mới nhất");
+  }
+  if (truoc && tu <= truoc.tu_ngay) throw httpError(400, `Ngày bắt đầu phải sau ${ngayVn(truoc.tu_ngay)} (ngày bắt đầu của bảng giá trước)`);
+  if (den && den < tu) throw httpError(400, `Ngày kết thúc phải từ ${ngayVn(tu)} trở đi`);
+  const ct = docGiaBody(body, loai, bg.chi_tiet);
+  const ghiChu = body.ghi_chu !== undefined ? String(body.ghi_chu || "").trim().slice(0, 500) || null : bg.ghi_chu;
+  const thayDoi = soSanhBangGia(bg, { ...bg, tu_ngay: tu, den_ngay: den, chi_tiet: ct, ghi_chu: ghiChu });
+  if (!thayDoi.length) return danhSachBangGia({ loai });
+  await trongGiaoDich(async (tx) => {
+    await luuCotBangGia(tx, bg.id, ct, loai, { tu, den, ghiChu, nguoi });
+    await ghiLichSuGia(tx, {
+      bangGiaId: bg.id, loai, hanhDong: "sua", nguoi,
+      noiDung: `Sửa bảng giá ${LOAI_GIA[loai]} ${thoiGianBg(bg)}: ${thayDoi.join("; ")}`,
+    });
+    // đổi ngày bắt đầu -> biểu giá trước kết thúc ngay trước đó
+    if (truoc && tu !== bg.tu_ngay) await datNgayKetThuc(tx, truoc, congNgay(tu, -1), nguoi, "Đổi ngày kết thúc theo bảng giá kế tiếp");
+  });
+  return danhSachBangGia({ loai });
+}
+
+/** Xoá biểu giá mới nhất (nhập nhầm) -> biểu giá trước áp dụng tiếp, chưa có thời hạn */
+async function xoaBangGia(id, nguoi = null) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const all = await docBangGia(pool);
+  const loai = all.find((b) => b.id === Number(id))?.loai;
+  if (!loai) throw httpError(404, "Không tìm thấy bảng giá");
+  const list = all.filter((b) => b.loai === loai);
+  const i = list.findIndex((b) => b.id === Number(id));
+  if (i !== list.length - 1) throw httpError(400, "Chỉ xoá được bảng giá mới nhất");
+  if (list.length === 1) throw httpError(400, `Phải còn ít nhất 1 bảng giá ${LOAI_GIA[loai]}`);
+  const bg = list[i];
+  const truoc = list[i - 1];
+  await trongGiaoDich(async (tx) => {
+    await new mssql.Request(tx).input("id", mssql.Int, bg.id).query(`DELETE FROM ${BANG_GIA_TABLE} WHERE id = @id`);
+    await ghiLichSuGia(tx, {
+      bangGiaId: bg.id, loai, hanhDong: "xoa", nguoi,
+      noiDung: `Xoá bảng giá ${LOAI_GIA[loai]} ${thoiGianBg(bg)}. ${moTaBangGia(bg)}`,
+    });
+    await new mssql.Request(tx).input("id", mssql.Int, truoc.id).input("ng", mssql.NVarChar(255), nguoi)
+      .query(`UPDATE ${BANG_GIA_TABLE} SET den_ngay = NULL, nguoi_sua = @ng, updated_at = GETDATE() WHERE id = @id`);
+    await ghiLichSuGia(tx, {
+      bangGiaId: truoc.id, loai, hanhDong: "ket_thuc", nguoi,
+      noiDung: `Áp dụng tiếp sau khi xoá bảng giá mới nhất: bảng giá ${thoiGianBg(truoc)} ⇒ ${thoiGianBg({ ...truoc, den_ngay: null })}`,
+    });
+  });
+  return danhSachBangGia({ loai });
 }
 
 function extractSpreadsheet(value) {
@@ -1927,6 +2367,8 @@ async function importExcel(buffer, { tu_ngay } = {}, nguoi = null) {
 
 module.exports = {
   TRANG_THAI,
+  suaHocVienCtv,
+  xoaHocVienCtv,
   list,
   thongKe,
   getDetail,
@@ -1950,10 +2392,15 @@ module.exports = {
   xoaDauMoi,
   getCauHinh,
   saveCauHinh,
+  danhSachBangGia,
+  lichSuBangGia,
+  themBangGia,
+  suaBangGia,
+  xoaBangGia,
   dongBoGoogleSheet,
   dongBoTuDong,
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate },
+  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
 };
