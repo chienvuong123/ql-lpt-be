@@ -509,6 +509,9 @@ async function luuDauMoi(body = {}) {
         BEGIN
           UPDATE ${DAU_MOI_TABLE} SET ten = @ten WHERE ten = @cu;
           UPDATE ${TABLE} SET dau_moi = @ten WHERE dau_moi = @cu;
+          -- bảng giá riêng của CTV đi theo tên mới
+          IF COL_LENGTH('bang_gia_hoc_phi', 'dau_moi') IS NOT NULL UPDATE bang_gia_hoc_phi SET dau_moi = @ten WHERE dau_moi = @cu;
+          IF COL_LENGTH('bang_gia_hoc_phi_lich_su', 'dau_moi') IS NOT NULL UPDATE bang_gia_hoc_phi_lich_su SET dau_moi = @ten WHERE dau_moi = @cu;
         END
         MERGE ${DAU_MOI_TABLE} t USING (SELECT ISNULL(@ten, '') AS ten) s ON t.ten = s.ten
         WHEN MATCHED THEN UPDATE SET -- thêm mới trùng tên đầu mối đã có: ô để trống thì giữ thông tin cũ

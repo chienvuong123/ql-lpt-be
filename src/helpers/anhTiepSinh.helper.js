@@ -2,7 +2,7 @@
 
 /**
  * Lưu ảnh chân dung học viên (tiếp sinh) ra ổ đĩa thay vì base64 trong DB.
- * Cấu trúc: <TS_IMG_DIR>/<moto|oto>/<YYYY>/<MM>/<ma_ho_so>_<thoigian>.<ext>
+ * Cấu trúc: <TS_IMG_DIR>/<moto|oto>/<YYYY>/<MM>/<ma_ho_so>.<ext> (chụp lại thì ghi đè)
  * Mặc định TS_IMG_DIR = D:\ts-img. Trong DB chỉ lưu "file:moto/2026/12/xxx.jpg".
  */
 
@@ -28,8 +28,7 @@ async function luuAnh(hs, dataUrl, ngay = new Date()) {
   if (!m) throw new Error("Ảnh không hợp lệ");
   const d = ngay instanceof Date && !isNaN(ngay) ? ngay : new Date();
   const rel = path.posix.join(nhomHang(hs), String(d.getFullYear()), pad(d.getMonth() + 1));
-  const ts = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-  const ten = `${String(hs.ma_ho_so || hs.id).replace(/[^\w.-]/g, "_")}_${ts}.${EXT[m[1]]}`;
+  const ten = `${String(hs.ma_ho_so || hs.id).replace(/[^\w.-]/g, "_")}.${EXT[m[1]]}`;
   const dir = path.join(ROOT, rel);
   await fs.promises.mkdir(dir, { recursive: true });
   await fs.promises.writeFile(path.join(dir, ten), Buffer.from(m[2], "base64"));
@@ -51,4 +50,12 @@ async function docAnh(val) {
   }
 }
 
-module.exports = { luuAnh, docAnh, ROOT };
+/** Xoá file ảnh cũ (giá trị DB "file:..."), bỏ qua nếu không có / lỗi */
+async function xoaAnh(val) {
+  if (!val || !val.startsWith(PREFIX)) return;
+  const file = path.resolve(ROOT, val.slice(PREFIX.length));
+  if (!file.startsWith(path.resolve(ROOT) + path.sep)) return;
+  await fs.promises.unlink(file).catch(() => {});
+}
+
+module.exports = { luuAnh, docAnh, xoaAnh, ROOT };

@@ -80,9 +80,9 @@ function hocPhi(hs, cfg = {}) {
   // Bảng giá theo thời gian áp dụng: lấy biểu giá của ngày khai hồ sơ
   const ngay = String(hs.thoi_gian_khai || hs.created_at || new Date().toISOString()).slice(0, 10);
   const loai = ["gia_b1", "gia_b2", "gia_c1"].includes(key) ? "oto" : "moto"; // bảng giá mô tô / ô tô riêng
-  const bg = Array.isArray(cfg.bang_gia)
-    ? cfg.bang_gia.find((b) => (b.loai || "moto") === loai && b.tu_ngay <= ngay && (!b.den_ngay || b.den_ngay >= ngay)) || {}
-    : cfg;
+  const tim = (ds) => ds?.find((b) => (b.loai || "moto") === loai && b.tu_ngay <= ngay && (!b.den_ngay || b.den_ngay >= ngay));
+  // CTV có bảng giá riêng hiệu lực ngày khai -> theo bảng giá CTV
+  const bg = Array.isArray(cfg.bang_gia) ? tim(cfg.bang_gia_ctv?.[String(hs.dau_moi || "").trim()]) || tim(cfg.bang_gia) || {} : cfg;
   if (!key) return null;
   // biểu giá có chi tiết khoản thu -> học phí của hạng (tắt học phí = 0)
   let ct = bg.chi_tiet;
