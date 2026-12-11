@@ -787,7 +787,16 @@ async function getDetail(id) {
         FROM ${TABLE} WITH (NOLOCK) WHERE cccd = @cccd AND id <> @id
         ORDER BY CASE WHEN id < @id THEN 0 ELSE 1 END, id DESC`)).recordset
     : [];
-  return { ...row, lich_su: logs.recordset, khoa_da_vao: vaoKhoa, ho_so_trung: trung };
+  // Đã được xếp vào khoá (lớp) bên Đào tạo -> hiện "Đã vào khoá học" ở Tiếp sinh
+  const lop = row.lop_id
+    ? (await pool.request().input("lop", mssql.Int, row.lop_id).input("id", mssql.Int, row.id).query(`
+        IF OBJECT_ID('lop_hoc_du_kien') IS NOT NULL
+          SELECT l.id, l.hang, l.khoa, l.trang_thai, CONVERT(varchar(10), l.ngay_khai_giang, 23) AS ngay_khai_giang,
+            CONVERT(varchar(19), l.khai_giang_at, 120) AS khai_giang_at,
+            (SELECT CONVERT(varchar(19), xep_lop_at, 120) FROM ${TABLE} WHERE id = @id) AS xep_lop_at
+          FROM lop_hoc_du_kien l WITH (NOLOCK) WHERE l.id = @lop`).catch(() => ({ recordset: [] }))).recordset?.[0] || null
+    : null;
+  return { ...row, lich_su: logs.recordset, khoa_da_vao: vaoKhoa, lop_vao_khoa: lop, ho_so_trung: trung };
 }
 
 async function list(query = {}) {
