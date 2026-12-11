@@ -13,7 +13,7 @@ const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
-const { ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
+const { ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const HINH_THUC = { tien_mat: "Tiền mặt", chuyen_khoan: "Chuyển khoản" };
 
@@ -778,4 +778,107 @@ async function duyetBoHoc(id, body = {}, nguoi) {
   return chiTietDot(dot.id);
 }
 
-module.exports = { danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, duyetBoHoc, HINH_THUC };
+
+// ─── Chuyển hạng: tiếp sinh báo lên, kế toán duyệt ───
+// Không chênh giá: chỉ báo, kế toán bấm duyệt. Chênh giá: kế toán thu thêm / hoàn tiền rồi duyệt -> HV mới hiện ở danh sách Đào tạo.
+const XU_LY_CH = { khong: "Không phát sinh chi phí", thu_them: "Thu thêm", hoan: "Hoàn tiền" };
+const tienCanXuLy = (x) => ({
+  thu_them: x.phai_thu === null || x.phai_thu === undefined ? 0 : Math.max(0, x.phai_thu - (x.da_thu || 0)),
+  hoan: x.phai_thu === null || x.phai_thu === undefined ? 0 : Math.max(0, (x.da_thu || 0) - x.phai_thu),
+});
+const CH_COLUMNS = `c.id, c.ho_so_id, c.tu_loai_hinh, c.den_loai_hinh, c.phai_thu_cu, c.phai_thu_moi, c.chenh, c.da_thu AS da_thu_luc_gui,
+  c.chan, c.trang_thai, c.ghi_chu, c.nguoi_gui, CONVERT(varchar(19), c.created_at, 120) AS created_at,
+  c.kt_xu_ly, c.kt_so_tien, c.kt_ghi_chu, c.kt_nguoi, CONVERT(varchar(19), c.kt_at, 120) AS kt_at,
+  h.ma_ho_so, h.ho_ten, h.cccd, h.dien_thoai, h.dau_moi, h.hang, h.loai_hinh, h.nop_kt_so_tien AS phai_thu, t.da_thu,
+  CAST(CASE WHEN h.cho_kt_chuyen_hang = c.id THEN 1 ELSE 0 END AS BIT) AS dang_chan,
+  CONVERT(varchar(19), h.nop_kt_at, 120) AS nop_kt_at, c.anh_minh_chung`;
+
+// Không trả đường dẫn file ảnh, chỉ số ảnh (xem ảnh qua /tiep-sinh/chuyen-hang/:id/anh)
+function boAnh({ anh_minh_chung: a, ...x }) {
+  let n = 0;
+  try { n = (JSON.parse(a || "[]") || []).length; } catch { n = 0; }
+  return { ...x, so_anh: n, ...tienCanXuLy(x) };
+}
+
+/** Danh sách yêu cầu chuyển hạng: trang_thai = cho_duyet (mặc định) | da_duyet | tat_ca */
+async function danhSachChuyenHang(query = {}) {
+  await ensureTables();
+  await dongBoPhaiThu();
+  const pool = await connectSQL();
+  const tt = ["cho_duyet", "da_duyet"].includes(query.trang_thai) ? query.trang_thai : query.trang_thai === "tat_ca" ? null : "cho_duyet";
+  const [r, dem] = await Promise.all([
+    pool.request().input("tt", mssql.VarChar(20), tt).query(`
+      SELECT TOP 500 ${CH_COLUMNS}
+      FROM ${CHUYEN_HANG_TABLE} c JOIN ${TABLE} h WITH (NOLOCK) ON h.id = c.ho_so_id ${DA_THU_APPLY}
+      WHERE (@tt IS NULL OR c.trang_thai = @tt)
+      ORDER BY CASE WHEN c.trang_thai = 'cho_duyet' THEN 0 ELSE 1 END, c.id DESC`),
+    pool.request().query(`SELECT COUNT(*) AS cho_duyet, ISNULL(SUM(CASE WHEN chan = 1 THEN 1 ELSE 0 END), 0) AS cho_thu_hoan
+      FROM ${CHUYEN_HANG_TABLE} WITH (NOLOCK) WHERE trang_thai = 'cho_duyet'`),
+  ]);
+  return { data: r.recordset.map(boAnh), ...dem.recordset[0] };
+}
+
+/**
+ * Kế toán duyệt chuyển hạng. body: { hinh_thuc, ghi_chu }
+ * Còn phải thu -> lập phiếu thu số còn thiếu; thu dư -> lập phiếu hoàn (số âm) phần dư; không chênh -> chỉ duyệt.
+ */
+async function duyetChuyenHang(id, body = {}, nguoi) {
+  await ensureTables();
+  const pool = await connectSQL();
+  await dongBoPhaiThu();
+  const doc = async () => {
+    const r = await pool.request().input("id", mssql.Int, Number(id)).query(`
+      SELECT ${CH_COLUMNS} FROM ${CHUYEN_HANG_TABLE} c JOIN ${TABLE} h ON h.id = c.ho_so_id ${DA_THU_APPLY} WHERE c.id = @id`);
+    if (!r.recordset[0]) throw httpError(404, "Không tìm thấy yêu cầu chuyển hạng");
+    return boAnh(r.recordset[0]);
+  };
+  const yc = await doc();
+  if (yc.trang_thai !== "cho_duyet") throw httpError(400, "Yêu cầu này đã được duyệt");
+  const hinhThuc = HINH_THUC[body.hinh_thuc] ? body.hinh_thuc : "tien_mat";
+  const ghiChu = String(body.ghi_chu || "").trim().slice(0, 500) || null;
+  const tenHang = `${yc.tu_loai_hinh || "—"} → ${yc.den_loai_hinh || "—"}`;
+
+  // Chỉ thu thêm / hoàn tiền với yêu cầu chênh giá (yêu cầu cùng giá: kế toán chỉ bấm duyệt)
+  let xuLy = "khong";
+  let soTien = 0;
+  if (yc.chan && yc.thu_them > 0) {
+    xuLy = "thu_them";
+    soTien = yc.thu_them;
+    await thuPhi(yc.ho_so_id, { so_tien: soTien, hinh_thuc: hinhThuc, ghi_chu: `Thu thêm do chuyển hạng ${tenHang}${ghiChu ? ` — ${ghiChu}` : ""}` }, nguoi);
+  } else if (yc.chan && yc.hoan > 0) {
+    xuLy = "hoan";
+    soTien = yc.hoan;
+  }
+
+  await trongGiaoDich(async (tx, log) => {
+    if (xuLy === "hoan") {
+      // Phiếu hoàn: số âm, trừ vào học phí đã thu
+      await new mssql.Request(tx)
+        .input("sp", mssql.VarChar(30), `HT${String(yc.id).padStart(6, "0")}`)
+        .input("id", mssql.Int, yc.ho_so_id)
+        .input("st", mssql.Int, -soTien)
+        .input("ht", mssql.VarChar(20), hinhThuc)
+        .input("gc", mssql.NVarChar(500), `Hoàn tiền do chuyển hạng ${tenHang}${ghiChu ? ` — ${ghiChu}` : ""}`.slice(0, 500))
+        .input("ng", mssql.NVarChar(255), nguoi || null)
+        .input("ct", mssql.NVarChar(mssql.MAX), JSON.stringify({ hoc_phi: -soTien }))
+        .query(`INSERT INTO ${PHIEU_TABLE}(so_phieu, ho_so_id, so_tien, hinh_thuc, ghi_chu, nguoi_thu, chi_tiet) VALUES (@sp, @id, @st, @ht, @gc, @ng, @ct)`);
+    }
+    const up = await new mssql.Request(tx)
+      .input("id", mssql.Int, yc.id)
+      .input("xl", mssql.VarChar(20), xuLy)
+      .input("st", mssql.Int, soTien)
+      .input("gc", mssql.NVarChar(500), ghiChu)
+      .input("ng", mssql.NVarChar(255), nguoi || null)
+      .query(`UPDATE ${CHUYEN_HANG_TABLE} SET trang_thai = 'da_duyet', kt_xu_ly = @xl, kt_so_tien = @st, kt_ghi_chu = @gc, kt_nguoi = @ng, kt_at = GETDATE()
+              WHERE id = @id AND trang_thai = 'cho_duyet'`);
+    if (!up.rowsAffected[0]) throw httpError(409, "Yêu cầu vừa được người khác duyệt");
+    await new mssql.Request(tx).input("hs", mssql.Int, yc.ho_so_id).input("yc", mssql.Int, yc.id)
+      .query(`UPDATE ${TABLE} SET cho_kt_chuyen_hang = NULL WHERE id = @hs AND cho_kt_chuyen_hang = @yc`);
+    const tien = soTien ? ` — ${XU_LY_CH[xuLy].toLowerCase()} ${soTien.toLocaleString("vi-VN")} đ (${HINH_THUC[hinhThuc]})` : ` — ${XU_LY_CH.khong.toLowerCase()}`;
+    await log(yc.ho_so_id, "kt_duyet_chuyen_hang", `Kế toán duyệt chuyển hạng ${tenHang}${tien}${ghiChu ? `. Ghi chú: ${ghiChu}` : ""}`, nguoi,
+      { soTien: xuLy === "hoan" ? -soTien : soTien || null });
+  });
+  return doc();
+}
+
+module.exports = { danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, duyetBoHoc, danhSachChuyenHang, duyetChuyenHang, HINH_THUC };

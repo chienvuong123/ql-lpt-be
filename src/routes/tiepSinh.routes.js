@@ -34,6 +34,8 @@ router.get("/ke-toan/dot", c.ktDot);
 router.get("/ke-toan/dot/:id", c.ktChiTietDot);
 router.post("/ke-toan/dot/:id/duyet", c.ktDuyetDot);
 router.post("/ke-toan/dot/:id/duyet-bo-hoc", c.ktDuyetBoHoc);
+router.get("/ke-toan/chuyen-hang", c.ktChuyenHang);
+router.post("/ke-toan/chuyen-hang/:id/duyet", c.ktDuyetChuyenHang);
 // Đào tạo — xếp lớp học viên (chỉ HV kế toán đã thu đủ tiền)
 router.get("/xep-lop/du-dieu-kien", c.xlDuDieuKien);
 router.get("/xep-lop/tra-cuu", c.xlTraCuu);
@@ -116,6 +118,8 @@ router.post("/ho-so/:id/in", c.danhDauIn);
 router.get("/ho-so/:id/mau-don/:mau", c.mauDon);
 router.post("/ho-so/:id/chuyen-hoc-phi", c.chuyenHocPhi);
 router.post("/ho-so/:id/chuyen-hang", c.chuyenHang);
+router.get("/ho-so/:id/chuyen-hang", c.lichSuChuyenHang);
+router.get("/chuyen-hang/:id/anh", c.anhChuyenHang);
 router.post("/ho-so/:id/chuyen-phi-kham", c.chuyenPhiKham);
 router.post("/ho-so/:id/bo-hoc", c.boHoc);
 router.put("/ho-so/:id/chiet-khau", c.chietKhau);

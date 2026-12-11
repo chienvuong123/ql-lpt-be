@@ -103,7 +103,8 @@ const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, M
   FROM ${PHIEU_TABLE} p WITH (NOLOCK) WHERE p.ho_so_id = h.id) t`;
 // Đủ điều kiện xếp lớp: kế toán đã thu đủ, chưa bỏ học
 // hoặc được nhập thẳng từ "Nhập DS hàng loạt" ở màn Vào khóa (nhap_vao_khoa = 1)
-const DU_DIEU_KIEN = `h.bo_hoc_at IS NULL AND (h.nhap_vao_khoa = 1 OR (h.nop_kt_at IS NOT NULL AND h.nop_kt_so_tien IS NOT NULL
+// + không có lần chuyển hạng chênh giá đang chờ kế toán thu thêm / hoàn tiền
+const DU_DIEU_KIEN = `h.bo_hoc_at IS NULL AND h.cho_kt_chuyen_hang IS NULL AND (h.nhap_vao_khoa = 1 OR (h.nop_kt_at IS NOT NULL AND h.nop_kt_so_tien IS NOT NULL
   AND t.da_thu > 0 AND t.da_thu >= h.nop_kt_so_tien))`;
 
 // Hạng đào tạo của học viên: hạng A chia 2 loại — A (xe côn tay) và A.02 (xe tay ga, theo loại hình đăng ký)
@@ -327,7 +328,7 @@ async function themVaoLop(id, ids = [], nguoi = null, opts = {}) {
   const loi = [];
   for (const hv of r.recordset) {
     const ten = `${hv.ho_ten} (${hv.ma_ho_so})`;
-    if (!hv.du_dk) loi.push(`${ten} chưa đủ điều kiện (chưa đóng đủ học phí hoặc đã bỏ học)`);
+    if (!hv.du_dk) loi.push(`${ten} chưa đủ điều kiện (chưa đóng đủ học phí, đang chờ kế toán xử lý chuyển hạng hoặc đã bỏ học)`);
     else if (hv.lop_id === lop.id) loi.push(`${ten} đã ở trong lớp này`);
     else if (hv.lop_id) loi.push(`${ten} đã được xếp vào lớp khác`);
     else if (String(hv.hang || "").toUpperCase() !== lop.hang) loi.push(`${ten} học hạng ${hv.hang || "—"}, không khớp lớp hạng ${lop.hang}`);

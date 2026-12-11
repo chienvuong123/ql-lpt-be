@@ -67,6 +67,8 @@ module.exports = {
   ktChiTietDot: wrap((req) => keToan.chiTietDot(req.params.id), "Lấy đợt gửi thành công"),
   ktDuyetDot: wrap((req) => keToan.duyetDot(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt thu"),
   ktDuyetBoHoc: wrap((req) => keToan.duyetBoHoc(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt học viên bỏ học"),
+  ktChuyenHang: wrap((req) => keToan.danhSachChuyenHang(req.query), "Lấy danh sách chuyển hạng thành công"),
+  ktDuyetChuyenHang: wrap((req) => keToan.duyetChuyenHang(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt chuyển hạng"),
   ktThuPhi: wrap((req) => keToan.thuPhi(req.params.id, req.body, nguoiThaoTac(req)), "Đã xác nhận thu phí"),
   // Bảng giá theo thời gian áp dụng (chỉ Phòng Kế toán cài đặt)
   ktBangGia: wrap((req) => service.danhSachBangGia(req.query), "Lấy bảng giá thành công"),
@@ -178,6 +180,8 @@ module.exports = {
   danhDauIn: wrap((req) => service.danhDauIn(req.params.id, nguoiThaoTac(req)), "Đã ghi nhận in hồ sơ"),
   chuyenHocPhi: wrap((req) => service.chuyenHocPhi(req.params.id, req.body, nguoiThaoTac(req)), "Đã chuyển học phí"),
   chuyenHang: wrap((req) => service.chuyenHang(req.params.id, req.body, nguoiThaoTac(req)), "Đã chuyển hạng"),
+  lichSuChuyenHang: wrap((req) => service.lichSuChuyenHang(req.params.id), "Lấy lịch sử chuyển hạng thành công"),
+  anhChuyenHang: wrap((req) => service.anhChuyenHang(req.params.id), "Lấy ảnh minh chứng thành công"),
   chuyenPhiKham: wrap((req) => service.chuyenPhiKham(req.params.id, req.body, nguoiThaoTac(req)), "Đã xử lý phí khám sức khoẻ"),
   boHoc: wrap((req) => service.boHoc(req.params.id, req.body, nguoiThaoTac(req)), "Đã chuyển học viên sang bỏ học"),
   nopKeToanList: wrap((req) => service.danhSachNopKeToan(req.query), "Lấy danh sách nộp kế toán thành công"),

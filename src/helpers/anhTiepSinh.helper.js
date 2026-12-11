@@ -58,4 +58,21 @@ async function xoaAnh(val) {
   await fs.promises.unlink(file).catch(() => {});
 }
 
-module.exports = { luuAnh, docAnh, xoaAnh, ROOT };
+
+/**
+ * Ảnh minh chứng (chụp màn hình...) của 1 nghiệp vụ: <TS_IMG_DIR>/minh-chung/<YYYY>/<MM>/<ma_ho_so>-<hau_to>.<ext>
+ * Trả về giá trị lưu DB ("file:...").
+ */
+async function luuMinhChung(hs, dataUrl, hauTo, ngay = new Date()) {
+  const m = /^data:image\/(jpeg|png|webp);base64,(.+)$/s.exec(dataUrl || "");
+  if (!m) throw new Error("Ảnh minh chứng không hợp lệ (chỉ nhận JPG, PNG, WEBP)");
+  const d = ngay instanceof Date && !isNaN(ngay) ? ngay : new Date();
+  const rel = path.posix.join("minh-chung", String(d.getFullYear()), pad(d.getMonth() + 1));
+  const ten = `${String(hs.ma_ho_so || hs.id).replace(/[^\w.-]/g, "_")}-${String(hauTo).replace(/[^\w.-]/g, "_")}.${EXT[m[1]]}`;
+  const dir = path.join(ROOT, rel);
+  await fs.promises.mkdir(dir, { recursive: true });
+  await fs.promises.writeFile(path.join(dir, ten), Buffer.from(m[2], "base64"));
+  return `${PREFIX}${rel}/${ten}`;
+}
+
+module.exports = { luuAnh, luuMinhChung, docAnh, xoaAnh, ROOT };

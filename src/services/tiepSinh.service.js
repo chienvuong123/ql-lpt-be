@@ -16,7 +16,7 @@ const connectSQL = require("../configs/sql");
 const googleSheetService = require("./googleSheet.service");
 const Parser = require("../utils/googleSheetA1ExcelParser");
 const { normalizeCccd } = require("../utils/cccd.util");
-const { luuAnh, docAnh, xoaAnh } = require("../helpers/anhTiepSinh.helper");
+const { luuAnh, luuMinhChung, docAnh, xoaAnh } = require("../helpers/anhTiepSinh.helper");
 
 // Hồ sơ tách 2 bảng: Tiếp sinh tự tiếp nhận / Đào tạo nhập DS hàng loạt (màn Vào khóa).
 // TABLE = VIEW gộp 2 bảng cho Kế toán, Vào khóa, lớp... (sửa / xoá qua VIEW được trigger chuyển về đúng bảng gốc).
@@ -50,6 +50,8 @@ const DAU_MOI_TABLE = "tiep_sinh_dau_moi";
 const XOA_TABLE = "ho_so_tiep_sinh_da_xoa";
 // Các đợt gửi dữ liệu lên kế toán
 const NOP_KT_TABLE = "tiep_sinh_nop_ke_toan";
+// Yêu cầu chuyển hạng gửi kế toán duyệt
+const CHUYEN_HANG_TABLE = "tiep_sinh_chuyen_hang";
 // HV không ghi đầu mối -> mặc định trung tâm
 const DAU_MOI_MAC_DINH = "TT";
 
@@ -278,6 +280,36 @@ function ensureTables() {
       IF COL_LENGTH('${NOP_KT_TABLE}', 'ma_dot') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD ma_dot VARCHAR(30) NULL;
       -- Bên gửi đợt lên kế toán: tiep_sinh (mặc định, NULL) | dao_tao (nhập DS hàng loạt ở màn Vào khóa)
       IF COL_LENGTH('${NOP_KT_TABLE}', 'nguon') IS NULL ALTER TABLE ${NOP_KT_TABLE} ADD nguon VARCHAR(20) NULL;
+      -- Chuyển hạng đã gửi kế toán: chờ KT duyệt (cùng giá: chỉ báo; chênh giá: thu thêm / hoàn tiền)
+      -- cho_kt_chuyen_hang = id yêu cầu đang chặn (chênh giá) -> HV chưa hiện ở danh sách Đào tạo
+      IF COL_LENGTH('${TS_TABLE}', 'cho_kt_chuyen_hang') IS NULL ALTER TABLE ${TS_TABLE} ADD cho_kt_chuyen_hang INT NULL;
+      IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${CHUYEN_HANG_TABLE}')
+      BEGIN
+        CREATE TABLE ${CHUYEN_HANG_TABLE} (
+          id INT IDENTITY(1,1) PRIMARY KEY,
+          ho_so_id INT NOT NULL,
+          tu_loai_hinh NVARCHAR(100) NULL,
+          den_loai_hinh NVARCHAR(100) NULL,
+          phai_thu_cu INT NULL,
+          phai_thu_moi INT NULL,
+          chenh INT NOT NULL DEFAULT 0,
+          da_thu INT NOT NULL DEFAULT 0,
+          chan BIT NOT NULL DEFAULT 0,
+          trang_thai VARCHAR(20) NOT NULL DEFAULT 'cho_duyet',
+          ghi_chu NVARCHAR(500) NULL,
+          nguoi_gui NVARCHAR(255) NULL,
+          created_at DATETIME NOT NULL DEFAULT GETDATE(),
+          kt_xu_ly VARCHAR(20) NULL,
+          kt_so_tien INT NULL,
+          kt_ghi_chu NVARCHAR(500) NULL,
+          kt_nguoi NVARCHAR(255) NULL,
+          kt_at DATETIME NULL
+        );
+        CREATE INDEX IX_${CHUYEN_HANG_TABLE}_ho_so ON ${CHUYEN_HANG_TABLE}(ho_so_id);
+        CREATE INDEX IX_${CHUYEN_HANG_TABLE}_tt ON ${CHUYEN_HANG_TABLE}(trang_thai, created_at);
+      END
+      -- Ảnh minh chứng chuyển hạng (JSON danh sách "file:minh-chung/...")
+      IF COL_LENGTH('${CHUYEN_HANG_TABLE}', 'anh_minh_chung') IS NULL ALTER TABLE ${CHUYEN_HANG_TABLE} ADD anh_minh_chung NVARCHAR(MAX) NULL;
     `);
     // Đổi mã đợt kiểu cũ "TS-yyMMdd-NN" sang "TSyyMMddHHmmss"
     await pool.request().query(`
@@ -656,7 +688,7 @@ const selectCols = (bang = TABLE) => `
   CONVERT(varchar(10), ngay_cap_cccd, 23) AS ngay_cap_cccd,
   noi_cap, dien_thoai, email, dia_chi, noi_o_hien_tai, quoc_tich,
   hang, khoa_hoc, dia_diem_hoc, dau_moi, ghi_chu, nguon, nguon_ref,
-  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id,
+  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang,
   CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
   gplx_hang, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, can_bo_sung_sau,
   CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
@@ -1466,38 +1498,143 @@ async function chuyenHocPhi(id, body = {}, nguoi = null) {
   return { from: await getById(a.id, { withAnh: true }), to: await getById(b.id), so_tien: soTienChuyen };
 }
 
-/** 9. Chuyển hạng (kể cả khi đã in) — ghi chênh lệch: dư tiền / thu thêm */
+/**
+ * 9. Chuyển hạng (kể cả khi đã in, kể cả khi kế toán đã thu) — chỉ khoá khi HV đã được xếp vào lớp (vào khoá) bên Đào tạo.
+ * Chuyển bao nhiêu lần cũng được: lần trước chưa được kế toán duyệt -> thay bằng lần mới (kế toán chỉ duyệt 1 lần, chênh lệch tính gộp
+ * từ hạng trước lần chuyển đầu tiên chưa duyệt).
+ * Bắt buộc kèm ảnh minh chứng (body.anh_minh_chung: data URL, tối đa 5 ảnh). Luôn gửi yêu cầu cho kế toán duyệt:
+ *  - không chênh giá: chỉ báo, kế toán bấm duyệt;
+ *  - chênh giá: chờ kế toán thu thêm / hoàn tiền — trong lúc chờ, HV chưa hiện ở danh sách Đào tạo.
+ */
 async function chuyenHang(id, body = {}, nguoi = null) {
   await ensureTables();
   const a = await layHoSo(id);
   canDaDuyet(a);
-  if (a.kt_thu_at) throw httpError(423, "Kế toán đã thu — không chuyển hạng được");
+  if (a.lop_id) throw httpError(423, "Học viên đã được xếp vào khoá học bên Đào tạo — không chuyển hạng được");
   const moi = String(body.loai_hinh || "").trim();
   if (!GIA_KEY[moi]) throw httpError(400, "Loại hình học mới không hợp lệ");
   if (moi === a.loai_hinh) throw httpError(400, "Học viên đang học loại hình này");
+  const anhMc = (Array.isArray(body.anh_minh_chung) ? body.anh_minh_chung : [body.anh_minh_chung]).filter(Boolean);
+  if (!anhMc.length) throw httpError(400, "Cần đính kèm ảnh minh chứng chuyển hạng (chụp màn hình / ảnh giấy tờ)");
+  if (anhMc.length > 5) throw httpError(400, "Tối đa 5 ảnh minh chứng");
+  if (anhMc.some((x) => !/^data:image\/(jpeg|png|webp);base64,/.test(String(x)))) throw httpError(400, "Ảnh minh chứng không hợp lệ (chỉ nhận JPG, PNG, WEBP)");
 
-  const cfg = await getCauHinh();
+  const pool = await connectSQL();
+  const [cfg, ns] = await Promise.all([
+    getCauHinh(),
+    pool.request().input("id", mssql.Int, a.id).query(`
+      SELECT ${NOP_KT_COLUMNS}, nop_kt_at, nop_kt_so_tien, ISNULL(nhap_vao_khoa, 0) AS nhap_vao_khoa,
+        (SELECT ISNULL(SUM(p.so_tien), 0) FROM phieu_thu_tiep_sinh p WITH (NOLOCK) WHERE p.ho_so_id = h.id) AS da_thu
+      FROM ${TABLE} h WHERE id = @id`).catch(() =>
+      // chưa có bảng phiếu thu (chưa mở màn kế toán lần nào)
+      pool.request().input("id", mssql.Int, a.id).query(`
+        SELECT ${NOP_KT_COLUMNS}, nop_kt_at, nop_kt_so_tien, ISNULL(nhap_vao_khoa, 0) AS nhap_vao_khoa, 0 AS da_thu
+        FROM ${TABLE} h WHERE id = @id`)),
+  ]);
+  const goc = ns.recordset[0];
+  // Lần chuyển hạng trước chưa được kế toán duyệt (cũ nhất) -> gộp: tính chênh lệch từ hạng trước lần đó
+  const choCu = (await pool.request().input("id", mssql.Int, a.id).query(`
+    SELECT TOP 1 id, tu_loai_hinh, phai_thu_cu FROM ${CHUYEN_HANG_TABLE} WHERE ho_so_id = @id AND trang_thai = 'cho_duyet' ORDER BY id`)).recordset[0];
   const cu = tinhPhaiThu(a, cfg).tong;
   const sau = tinhPhaiThu({ ...a, loai_hinh: moi, tong_thu: null }, cfg).tong;
   if (cu === null || sau === null) throw httpError(400, "Chưa có giá của hạng cũ/mới (Kế toán cài đặt bảng giá)");
   const chenh = sau - cu;
   const ketQua =
     chenh < 0 ? `dư ${vnd(-chenh)} (hoàn lại hoặc chuyển cho HV khác)` : chenh > 0 ? `thu thêm ${vnd(chenh)}` : "không chênh lệch";
+  // Số phải thu kế toán theo hạng mới (đã trừ chiết khấu / tiền được chuyển)
+  const ktCu = goc ? rowNopKt(goc, cfg).so_tien : null;
+  const ktMoi = goc ? rowNopKt({ ...goc, loai_hinh: moi, hang: normalizeHang(moi), tong_thu: null }, cfg).so_tien : null;
+  // Luôn báo kế toán; chênh giá (tính gộp với lần chưa duyệt) -> chặn ở danh sách Đào tạo cho tới khi kế toán thu thêm / hoàn tiền và duyệt
+  const guiKt = true;
+  const tuLoai = choCu ? choCu.tu_loai_hinh : a.loai_hinh || a.hang || null;
+  const giaTruoc = choCu && choCu.phai_thu_cu !== null ? choCu.phai_thu_cu : ktCu ?? cu;
+  const giaSau = ktMoi ?? sau;
+  const chenhGop = giaSau - giaTruoc;
+  const chan = chenhGop !== 0;
+  // Khoá học đổi theo hạng mới (mô tô <-> ô tô) nếu đang để mặc định
+  const hangMoi = normalizeHang(moi);
+  const khoaMoi = !a.khoa_hoc || a.khoa_hoc === khoaHocMacDinh(a.hang) ? khoaHocMacDinh(hangMoi) : a.khoa_hoc;
 
-  await trongGiaoDich(async (tx, log) => {
+  const yc = await trongGiaoDich(async (tx, log) => {
     await new mssql.Request(tx)
       .input("id", mssql.Int, a.id)
       .input("lh", mssql.NVarChar(100), moi)
-      .input("hang", mssql.NVarChar(10), normalizeHang(moi))
+      .input("hang", mssql.NVarChar(10), hangMoi)
+      .input("kh", mssql.NVarChar(255), khoaMoi)
+      .input("st", mssql.Int, ktMoi)
       .query(`UPDATE ${TABLE}
-              SET loai_hinh = @lh, hang = @hang, tong_thu = NULL,
+              SET loai_hinh = @lh, hang = @hang, khoa_hoc = @kh, tong_thu = NULL,
+                  nop_kt_so_tien = CASE WHEN nop_kt_at IS NOT NULL THEN @st ELSE nop_kt_so_tien END,
                   trang_thai = '${TRANG_THAI.DA_DUYET}', updated_at = GETDATE()
               WHERE id = @id`);
+    let ycId = null;
+    if (choCu) {
+      await new mssql.Request(tx).input("id", mssql.Int, a.id).query(`
+        UPDATE ${CHUYEN_HANG_TABLE} SET trang_thai = 'thay_the', kt_at = GETDATE(), kt_ghi_chu = N'Đã thay bằng lần chuyển hạng sau'
+        WHERE ho_so_id = @id AND trang_thai = 'cho_duyet'`);
+    }
+    if (guiKt) {
+      const ins = await new mssql.Request(tx)
+        .input("id", mssql.Int, a.id)
+        .input("tu", mssql.NVarChar(100), tuLoai)
+        .input("den", mssql.NVarChar(100), moi)
+        .input("cu", mssql.Int, giaTruoc)
+        .input("moi", mssql.Int, giaSau)
+        .input("chenh", mssql.Int, chenhGop)
+        .input("dt", mssql.Int, Number(goc.da_thu) || 0)
+        .input("chan", mssql.Bit, chan)
+        .input("gc", mssql.NVarChar(500), String(body.ghi_chu || "").trim().slice(0, 500) || null)
+        .input("ng", mssql.NVarChar(255), nguoi || null)
+        .query(`INSERT INTO ${CHUYEN_HANG_TABLE}(ho_so_id, tu_loai_hinh, den_loai_hinh, phai_thu_cu, phai_thu_moi, chenh, da_thu, chan, ghi_chu, nguoi_gui)
+                OUTPUT INSERTED.id VALUES (@id, @tu, @den, @cu, @moi, @chenh, @dt, @chan, @gc, @ng)`);
+      ycId = ins.recordset[0].id;
+      // Lưu ảnh minh chứng ra ổ đĩa: minh-chung/YYYY/MM/<mã hồ sơ>-chuyen-hang-<id yêu cầu>-<n>
+      const files = [];
+      for (let i = 0; i < anhMc.length; i++) files.push(await luuMinhChung(a, anhMc[i], `chuyen-hang-${ycId}-${i + 1}`));
+      await new mssql.Request(tx).input("id", mssql.Int, ycId).input("anh", mssql.NVarChar(mssql.MAX), JSON.stringify(files))
+        .query(`UPDATE ${CHUYEN_HANG_TABLE} SET anh_minh_chung = @anh WHERE id = @id`);
+      await new mssql.Request(tx).input("id", mssql.Int, a.id).input("yc", mssql.Int, chan ? ycId : null)
+        .query(`UPDATE ${TABLE} SET cho_kt_chuyen_hang = @yc WHERE id = @id`);
+    }
+    const gop = choCu ? ` — thay lần chuyển chưa duyệt (tính gộp từ ${tuLoai})` : "";
+    const guiNote = `${gop}${chan ? " — đã báo kế toán, chờ kế toán thu thêm / hoàn tiền" : " — đã báo kế toán (không phát sinh chi phí)"} (kèm ${anhMc.length} ảnh minh chứng)`;
     await log(a.id, "chuyen_hang",
-      `Chuyển hạng: ${a.loai_hinh || a.hang} → ${moi}. Phải thu ${vnd(cu)} → ${vnd(sau)}: ${ketQua}${ghiChuThem(body)}`, nguoi,
+      `Chuyển hạng: ${a.loai_hinh || a.hang} → ${moi}. Phải thu ${vnd(cu)} → ${vnd(sau)}: ${ketQua}${ghiChuThem(body)}${guiNote}`, nguoi,
       { soTien: chenh });
+    return ycId;
   });
-  return { hs: await getById(a.id, { withAnh: true }), chenh_lech: chenh, phai_thu_cu: cu, phai_thu_moi: sau };
+  return {
+    hs: await getById(a.id, { withAnh: true }), chenh_lech: chenh, phai_thu_cu: cu, phai_thu_moi: sau,
+    gui_ke_toan: guiKt, cho_ke_toan: chan, yeu_cau_id: yc,
+  };
+}
+
+
+/** Lịch sử chuyển hạng của 1 hồ sơ (kèm số ảnh minh chứng) */
+async function lichSuChuyenHang(hoSoId) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const r = await pool.request().input("id", mssql.Int, Number(hoSoId)).query(`
+    SELECT id, ho_so_id, tu_loai_hinh, den_loai_hinh, phai_thu_cu, phai_thu_moi, chenh, chan, trang_thai, ghi_chu, nguoi_gui,
+      CONVERT(varchar(19), created_at, 120) AS created_at, kt_xu_ly, kt_so_tien, kt_ghi_chu, kt_nguoi,
+      CONVERT(varchar(19), kt_at, 120) AS kt_at, anh_minh_chung
+    FROM ${CHUYEN_HANG_TABLE} WITH (NOLOCK) WHERE ho_so_id = @id ORDER BY id DESC`);
+  return r.recordset.map(({ anh_minh_chung: a, ...x }) => {
+    let n = 0;
+    try { n = (JSON.parse(a || "[]") || []).length; } catch { n = 0; }
+    return { ...x, so_anh: n };
+  });
+}
+
+/** Ảnh minh chứng của 1 lần chuyển hạng -> danh sách data URL */
+async function anhChuyenHang(ycId) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const r = await pool.request().input("id", mssql.Int, Number(ycId)).query(`SELECT anh_minh_chung FROM ${CHUYEN_HANG_TABLE} WHERE id = @id`);
+  if (!r.recordset[0]) throw httpError(404, "Không tìm thấy lần chuyển hạng");
+  let ds = [];
+  try { ds = JSON.parse(r.recordset[0].anh_minh_chung || "[]") || []; } catch { ds = []; }
+  return (await Promise.all(ds.map((f) => docAnh(f)))).filter(Boolean);
 }
 
 /** 10. Phí khám sức khoẻ: HV đã tự khám -> hoàn tiền hoặc chuyển sang HV khác */
@@ -2427,6 +2564,8 @@ module.exports = {
   remove,
   chuyenHocPhi,
   chuyenHang,
+  lichSuChuyenHang,
+  anhChuyenHang,
   chuyenPhiKham,
   boHoc,
   danhSachDauMoi,
@@ -2446,5 +2585,5 @@ module.exports = {
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
+  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
 };
