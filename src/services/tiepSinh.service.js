@@ -90,6 +90,9 @@ const EDITABLE = {
   khoa_hoc: mssql.NVarChar(255),
   dia_diem_hoc: mssql.NVarChar(255),
   dau_moi: mssql.NVarChar(255),
+  // Loại đầu mối: LK (giáo viên liên kết) | TT (trung tâm) | CBNV (cán bộ nhân viên); dau_moi_khai = đầu mối HV tự khai trên form
+  loai_dau_moi: mssql.VarChar(10),
+  dau_moi_khai: mssql.NVarChar(255),
   ghi_chu: mssql.NVarChar(1000),
   // theo Google Form: "Hạng A1" | "Hạng A - Xe côn tay (A)" | "Hạng A - Xe tay ga (A.02)"
   loai_hinh: mssql.NVarChar(100),
@@ -283,6 +286,9 @@ function ensureTables() {
       -- Chuyển hạng đã gửi kế toán: chờ KT duyệt (cùng giá: chỉ báo; chênh giá: thu thêm / hoàn tiền)
       -- cho_kt_chuyen_hang = id yêu cầu đang chặn (chênh giá) -> HV chưa hiện ở danh sách Đào tạo
       IF COL_LENGTH('${TS_TABLE}', 'cho_kt_chuyen_hang') IS NULL ALTER TABLE ${TS_TABLE} ADD cho_kt_chuyen_hang INT NULL;
+      -- Đầu mối tuyển sinh: loại (LK / TT / CBNV) + tên HV tự khai trên form (hiện trong ngoặc để NV đối chiếu)
+      IF COL_LENGTH('${TS_TABLE}', 'loai_dau_moi') IS NULL ALTER TABLE ${TS_TABLE} ADD loai_dau_moi VARCHAR(10) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'dau_moi_khai') IS NULL ALTER TABLE ${TS_TABLE} ADD dau_moi_khai NVARCHAR(255) NULL;
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${CHUYEN_HANG_TABLE}')
       BEGIN
         CREATE TABLE ${CHUYEN_HANG_TABLE} (
@@ -599,6 +605,8 @@ function cleanPayload(data = {}) {
     if (key === "gioi_tinh") v = normalizeGioiTinh(v);
     if (key === "hang") v = normalizeHang(v);
     if (key === "noi_cap" && v && /^cục cảnh sát$/i.test(v)) v = "Cục Cảnh sát QLHC về TTXH";
+    if (key === "loai_dau_moi" && v && !["LK", "TT", "CBNV"].includes(v.toUpperCase())) v = null;
+    if (key === "loai_dau_moi" && v) v = v.toUpperCase();
     if (key === "tong_thu" && v !== null) {
       const n = Number(String(v).replace(/[^\d]/g, ""));
       v = String(v).replace(/[^\d]/g, "") ? n : null;
@@ -688,7 +696,7 @@ const selectCols = (bang = TABLE) => `
   CONVERT(varchar(10), ngay_cap_cccd, 23) AS ngay_cap_cccd,
   noi_cap, dien_thoai, email, dia_chi, noi_o_hien_tai, quoc_tich,
   hang, khoa_hoc, dia_diem_hoc, dau_moi, ghi_chu, nguon, nguon_ref,
-  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang,
+  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang, loai_dau_moi, dau_moi_khai,
   CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
   gplx_hang, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, can_bo_sung_sau,
   CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
@@ -732,7 +740,7 @@ async function layThoiGianThu(pool, hs) {
 // Kế toán đã thu -> khoá các trường ảnh hưởng học phí / đối soát
 const KHOA_KHI_THU = {
   cccd: "CCCD", loai_hinh: "Hạng đăng ký", kham_suc_khoe: "Khám sức khoẻ", ngay_kham: "Ngày khám",
-  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh",
+  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Đầu mối tuyển sinh",
 };
 function chanSuaKhiDaThu(current, data) {
   if (!current?.kt_thu_at) return;
@@ -800,6 +808,13 @@ async function getDetail(id) {
 }
 
 
+// Nhóm hạng hiển thị ở Tổng quan: A (gồm A.02), A1, B1 (B số tự động), B2 (B số sàn), C1
+const NHOM_HANG_SQL = `(CASE UPPER(ISNULL(hang, ''))
+  WHEN 'A' THEN 'A' WHEN 'B1' THEN 'B1' WHEN 'B' THEN 'B2' WHEN 'B2' THEN 'B2' WHEN 'C' THEN 'C1' WHEN 'C1' THEN 'C1' ELSE 'A1' END)`;
+const NHOM_HANG = ["A", "A1", "B1", "B2", "C1"];
+// Số CCCD có từ 2 hồ sơ trở lên
+const CCCD_TRUNG_SQL = `SELECT cccd FROM ${TS_TABLE} WITH (NOLOCK) WHERE ISNULL(cccd, '') <> '' GROUP BY cccd HAVING COUNT(*) > 1`;
+
 // ─── Lọc theo luồng Tiếp sinh: mô tô (A1, A, A.02 — kể cả chưa chọn hạng) / ô tô (B, B1, B2, C, C1) ───
 const HANG_OTO_SQL = "('B','B1','B2','C','C1')";
 /** Điều kiện SQL theo loai (moto | oto) trên cột hạng; loai khác -> null (không lọc) */
@@ -846,6 +861,15 @@ async function list(query = {}) {
     where.push("hang = @hang");
   }
   if (locLoaiTs(query.loai)) where.push(locLoaiTs(query.loai));
+  if (NHOM_HANG.includes(query.nhom_hang)) {
+    req.input("nhom", mssql.VarChar(5), query.nhom_hang);
+    where.push(`${NHOM_HANG_SQL} = @nhom`);
+  }
+  // Cảnh báo ở Tổng quan: chờ duyệt quá 24 giờ / hồ sơ chưa xử lý trùng CCCD
+  if (query.qua_24h) where.push("trang_thai = 'cho_duyet' AND thoi_gian_khai < DATEADD(hour, -24, GETDATE())");
+  if (query.trung_cccd) {
+    where.push(`trang_thai IN ('cho_duyet', 'can_bo_sung') AND cccd IN (${CCCD_TRUNG_SQL})`);
+  }
   if (query.nguon) {
     req.input("nguon", mssql.VarChar(20), String(query.nguon));
     where.push("nguon = @nguon");
@@ -923,6 +947,9 @@ async function thongKe(query = {}) {
         SUM(CASE WHEN duyet_at >= @k0 AND duyet_at < @d1 THEN 1 ELSE 0 END) AS ky_da_duyet,
         SUM(CASE WHEN duyet_at >= @p0 AND duyet_at < @k0 THEN 1 ELSE 0 END) AS ky_da_duyet_truoc,
         (SELECT COUNT(*) FROM ${X} WHERE xoa_at >= @k0 AND xoa_at < @d1) AS ky_da_xoa,
+        (SELECT COUNT(*) FROM ${X}) AS tong_da_xoa,
+        SUM(CASE WHEN trang_thai = 'cho_duyet' AND thoi_gian_khai < DATEADD(hour, -24, GETDATE()) THEN 1 ELSE 0 END) AS qua_24h,
+        (SELECT COUNT(*) FROM ${T} WHERE trang_thai IN ('cho_duyet', 'can_bo_sung') AND cccd IN (${CCCD_TRUNG_SQL})) AS trung_cccd,
         (SELECT COUNT(*) FROM ${X} WHERE xoa_at >= @p0 AND xoa_at < @k0) AS ky_da_xoa_truoc
       FROM ${T};
 
@@ -933,6 +960,8 @@ async function thongKe(query = {}) {
       )
       SELECT CONVERT(varchar(10), days.ngay, 23) AS ngay,
         (SELECT COUNT(*) FROM ${T} WHERE CAST(thoi_gian_khai AS DATE) = days.ngay) AS tong,
+        (SELECT COUNT(*) FROM ${T} WHERE CAST(thoi_gian_khai AS DATE) = days.ngay AND ${locLoaiTs("moto")}) AS moto,
+        (SELECT COUNT(*) FROM ${T} WHERE CAST(thoi_gian_khai AS DATE) = days.ngay AND ${locLoaiTs("oto")}) AS oto,
         (SELECT COUNT(*) FROM ${T} WHERE CAST(duyet_at AS DATE) = days.ngay) AS da_xu_ly,
         (SELECT COUNT(*) FROM ${X} WHERE CAST(xoa_at AS DATE) = days.ngay) AS da_xoa
       FROM days OPTION (MAXRECURSION 100);
@@ -958,6 +987,13 @@ async function thongKe(query = {}) {
         WHERE trang_thai = 'cho_duyet'
       ) q WHERE rn <= 30
       ORDER BY an_hang_doi ASC, thoi_gian_khai ASC, id ASC;
+    
+      -- 4: số hồ sơ theo nhóm hạng (tổng + mới trong kỳ + mới kỳ trước)
+      SELECT ${NHOM_HANG_SQL} AS nhom, COUNT(*) AS tong,
+        SUM(CASE WHEN thoi_gian_khai >= @k0 AND thoi_gian_khai < @d1 THEN 1 ELSE 0 END) AS moi,
+        SUM(CASE WHEN thoi_gian_khai >= @p0 AND thoi_gian_khai < @k0 THEN 1 ELSE 0 END) AS moi_truoc
+      FROM ${T}
+      GROUP BY ${NHOM_HANG_SQL};
     `);
 
   const the = r.recordsets[0][0] || {};
@@ -974,6 +1010,10 @@ async function thongKe(query = {}) {
       khac: tyLe.khac || 0,
     },
     hang_doi: r.recordsets[3].filter((x) => !x.an_hang_doi),
+    theo_hang: Object.fromEntries(NHOM_HANG.map((h) => {
+      const x = r.recordsets[4].find((y) => y.nhom === h) || {};
+      return [h, { tong: x.tong || 0, moi: x.moi || 0, moi_truoc: x.moi_truoc || 0 }];
+    })),
     hang_doi_an: r.recordsets[3].filter((x) => x.an_hang_doi),
   };
 }
@@ -2430,6 +2470,10 @@ async function importRows(rows, { tuNgay = null, nguoi = null, oto = false } = {
       }
       if (!data.khoa_hoc) data.khoa_hoc = khoaHocMacDinh(data.hang);
       if (!data.dia_diem_hoc && cfg.dia_diem_hoc_mac_dinh) data.dia_diem_hoc = cfg.dia_diem_hoc_mac_dinh;
+      // Đầu mối HV khai trên form: có tên -> LK (giáo viên liên kết), không -> TT (trung tâm)
+      const coDauMoi = !!data.dau_moi && data.dau_moi !== DAU_MOI_MAC_DINH;
+      if (!data.loai_dau_moi) data.loai_dau_moi = coDauMoi ? "LK" : "TT";
+      if (coDauMoi && !data.dau_moi_khai) data.dau_moi_khai = data.dau_moi;
 
       // Cùng 1 lượt khai (đã nhập trước đó) = cùng mã phiếu trên sheet; hoặc hồ sơ cùng CCCD được tạo SAU lúc HV khai
       // (NV đã tiếp nhận chính lượt đăng ký này) -> chỉ điền các trường còn trống, không tạo mới
