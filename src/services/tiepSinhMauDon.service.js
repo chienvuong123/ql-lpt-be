@@ -87,7 +87,20 @@ function hocPhi(hs, cfg = {}) {
   // biểu giá có chi tiết khoản thu -> học phí của hạng (tắt học phí = 0)
   let ct = bg.chi_tiet;
   if (typeof ct === "string") { try { ct = JSON.parse(ct); } catch { ct = null; } }
-  if (ct?.hang) return ct.khoan?.includes("hoc_phi") ? so(ct.hang[key]?.hoc_phi) : 0;
+  if (ct?.hang) {
+    if (!ct.khoan?.includes("hoc_phi")) return 0;
+    // bảng giá ô tô theo đầu mối: học phí theo loại đầu mối TT / LK / CBNV
+    if (ct.kieu === "dau_moi") {
+      const ldm = String(hs.loai_dau_moi || "").toUpperCase() || (hs.dau_moi && String(hs.dau_moi).trim() !== "TT" ? "LK" : "TT");
+      // mã tính tiền riêng (dòng thêm, vd C1KM)
+      const maHang = { gia_b2: "B", gia_b1: "B01", gia_c1: "C1" }[key] || "";
+      const ma = String(hs.ma_tinh_tien || "").toUpperCase();
+      const rieng = ma ? (ct.dong_them || []).find((d) => d.hang === key && `${maHang}${d.loai || ""}` === ma) : null;
+      if (rieng) return so(rieng.hoc_phi);
+      return so(ct.hang[key]?.[ldm === "LK" ? "hoc_phi_lk" : ldm === "CBNV" ? "hoc_phi_cbnv" : "hoc_phi"]);
+    }
+    return so(ct.hang[key]?.hoc_phi);
+  }
   return so(bg[key]);
 }
 

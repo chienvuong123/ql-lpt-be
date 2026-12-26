@@ -39,6 +39,42 @@ const KHOAN_THU = ["hoc_phi", "phi_sk", "phi_sh", "phi_gplx", "phi_khac"];
 const TEN_KHOAN = { hoc_phi: "Học phí", phi_sk: "Phí SK", phi_sh: "Phí SH", phi_gplx: "Phí GPLX", phi_khac: "Phí khác" };
 const HANG_THEO_LOAI = { moto: ["gia_a1", "gia_a_con_tay", "gia_a_tay_ga"], oto: ["gia_b1", "gia_b2", "gia_c1"] };
 const TEN_HANG_GIA = { gia_a1: "A1", gia_a_con_tay: "A côn tay", gia_a_tay_ga: "A tay ga", gia_b1: "B1", gia_b2: "B2", gia_c1: "C1" };
+/**
+ * Bảng giá ô tô theo đầu mối (chi_tiet.kieu = "dau_moi"): học phí theo hạng × loại đầu mối (TT / LK / CBNV)
+ * + phí chung: TS-HS (phí hồ sơ, lưu ở khoản "phi_khac") và TS-SK (phí sức khoẻ, khoản "phi_sk", chỉ thu khi khám theo lịch trung tâm).
+ * Mã tính tiền: B (= B2 số sàn), B01 (= B1 số tự động), C1 + TT / LK / CBNV; TSHS, TSSK.
+ */
+const KIEU_DAU_MOI = "dau_moi";
+const LOAI_DAU_MOI = ["TT", "LK", "CBNV"];
+const MA_HANG_OTO = { gia_b2: "B", gia_b1: "B01", gia_c1: "C1" };
+const cotHocPhi = (ldm) => (ldm === "LK" ? "hoc_phi_lk" : ldm === "CBNV" ? "hoc_phi_cbnv" : "hoc_phi");
+/** Mã tính tiền của dòng thêm (vd C1 + KM -> C1KM) */
+const maDongThem = (d) => `${MA_HANG_OTO[d.hang] || ""}${d.loai || ""}`;
+/**
+ * Học phí ô tô của hồ sơ theo bảng giá kiểu "dau_moi":
+ * hồ sơ có mã tính tiền riêng (ma_tinh_tien) khớp 1 dòng thêm của hạng -> giá dòng đó;
+ * không có -> giá theo loại đầu mối TT / LK / CBNV.
+ */
+function hocPhiOto(ct, key, hs) {
+  const ma = String(hs?.ma_tinh_tien || "").toUpperCase();
+  if (ma) {
+    const rieng = (ct.dong_them || []).find((d) => d.hang === key && maDongThem(d) === ma);
+    if (rieng) return rieng.hoc_phi ?? null;
+  }
+  return ct.hang?.[key]?.[cotHocPhi(loaiDauMoiHs(hs))] ?? null;
+}
+/** Loại đầu mối của hồ sơ: đã lưu -> dùng; chưa -> có tên đầu mối (khác TT) là LK, không thì TT */
+const loaiDauMoiHs = (hs) => {
+  const v = String(hs?.loai_dau_moi || "").toUpperCase();
+  if (LOAI_DAU_MOI.includes(v)) return v;
+  return hs?.dau_moi && String(hs.dau_moi).trim() !== DAU_MOI_MAC_DINH ? "LK" : "TT";
+};
+/** Mã tính tiền đang áp dụng cho HV ô tô: mã riêng (dòng thêm có trong bảng giá) hoặc tự động hạng + loại đầu mối */
+function maHieuLucOto(ct, key, hs) {
+  const ma = String(hs?.ma_tinh_tien || "").toUpperCase();
+  if (ma && (ct.dong_them || []).some((d) => d.hang === key && maDongThem(d) === ma)) return ma;
+  return MA_HANG_OTO[key] ? `${MA_HANG_OTO[key]}${loaiDauMoiHs(hs)}` : null;
+}
 const LS_BANG_GIA_TABLE = "bang_gia_hoc_phi_lich_su";
 
 const KEY_OTO = ["gia_b1", "gia_b2", "gia_c1"];
@@ -93,6 +129,8 @@ const EDITABLE = {
   // Loại đầu mối: LK (giáo viên liên kết) | TT (trung tâm) | CBNV (cán bộ nhân viên); dau_moi_khai = đầu mối HV tự khai trên form
   loai_dau_moi: mssql.VarChar(10),
   dau_moi_khai: mssql.NVarChar(255),
+  // Mã tính tiền riêng (dòng thêm của bảng giá ô tô, vd C1KM); trống = tự động theo hạng + loại đầu mối
+  ma_tinh_tien: mssql.VarChar(30),
   ghi_chu: mssql.NVarChar(1000),
   // theo Google Form: "Hạng A1" | "Hạng A - Xe côn tay (A)" | "Hạng A - Xe tay ga (A.02)"
   loai_hinh: mssql.NVarChar(100),
@@ -289,6 +327,7 @@ function ensureTables() {
       -- Đầu mối tuyển sinh: loại (LK / TT / CBNV) + tên HV tự khai trên form (hiện trong ngoặc để NV đối chiếu)
       IF COL_LENGTH('${TS_TABLE}', 'loai_dau_moi') IS NULL ALTER TABLE ${TS_TABLE} ADD loai_dau_moi VARCHAR(10) NULL;
       IF COL_LENGTH('${TS_TABLE}', 'dau_moi_khai') IS NULL ALTER TABLE ${TS_TABLE} ADD dau_moi_khai NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'ma_tinh_tien') IS NULL ALTER TABLE ${TS_TABLE} ADD ma_tinh_tien VARCHAR(30) NULL;
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${CHUYEN_HANG_TABLE}')
       BEGIN
         CREATE TABLE ${CHUYEN_HANG_TABLE} (
@@ -607,6 +646,7 @@ function cleanPayload(data = {}) {
     if (key === "noi_cap" && v && /^cục cảnh sát$/i.test(v)) v = "Cục Cảnh sát QLHC về TTXH";
     if (key === "loai_dau_moi" && v && !["LK", "TT", "CBNV"].includes(v.toUpperCase())) v = null;
     if (key === "loai_dau_moi" && v) v = v.toUpperCase();
+    if (key === "ma_tinh_tien" && v) v = v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 30) || null;
     if (key === "tong_thu" && v !== null) {
       const n = Number(String(v).replace(/[^\d]/g, ""));
       v = String(v).replace(/[^\d]/g, "") ? n : null;
@@ -696,7 +736,7 @@ const selectCols = (bang = TABLE) => `
   CONVERT(varchar(10), ngay_cap_cccd, 23) AS ngay_cap_cccd,
   noi_cap, dien_thoai, email, dia_chi, noi_o_hien_tai, quoc_tich,
   hang, khoa_hoc, dia_diem_hoc, dau_moi, ghi_chu, nguon, nguon_ref,
-  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang, loai_dau_moi, dau_moi_khai,
+  loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang, loai_dau_moi, dau_moi_khai, ma_tinh_tien,
   CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
   gplx_hang, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, can_bo_sung_sau,
   CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
@@ -740,7 +780,7 @@ async function layThoiGianThu(pool, hs) {
 // Kế toán đã thu -> khoá các trường ảnh hưởng học phí / đối soát
 const KHOA_KHI_THU = {
   cccd: "CCCD", loai_hinh: "Hạng đăng ký", kham_suc_khoe: "Khám sức khoẻ", ngay_kham: "Ngày khám",
-  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Đầu mối tuyển sinh",
+  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Đầu mối tuyển sinh", ma_tinh_tien: "Mã tính tiền",
 };
 function chanSuaKhiDaThu(current, data) {
   if (!current?.kt_thu_at) return;
@@ -1450,6 +1490,8 @@ function tinhPhaiThu(hs, cfg) {
   const g = giaHoSo(cfg, hs);
   const key = GIA_KEY[hs.loai_hinh];
   const k = khoanCua(g, key);
+  // Bảng giá ô tô theo đầu mối: học phí theo loại đầu mối của HV (TT / LK / CBNV); loại đó chưa có giá -> chưa có giá
+  if (g?.chi_tiet?.kieu === KIEU_DAU_MOI && key) k.hoc_phi = hocPhiOto(g.chi_tiet, key, hs);
   const bat = (x) => k.bat.includes(x);
   // Học phí tắt -> 0; bật mà hạng chưa có giá -> null (chưa có giá)
   const giaGoc = k.khong_co ? null : bat("hoc_phi") ? k.hoc_phi : 0;
@@ -1779,7 +1821,7 @@ async function boHoc(id, body = {}, nguoi = null) {
 
 // ─── Nộp kế toán ─────────────────────────────────────
 // Hồ sơ đủ điều kiện = đã duyệt (đã thu tiền), chưa gửi kế toán. Ngày đóng tiền = thời điểm duyệt.
-const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, chiet_khau, gplx_hang,
+const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai, hang, loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, chiet_khau, gplx_hang, loai_dau_moi, ma_tinh_tien,
   can_bo_sung_sau, ly_do_bo_sung, trang_thai, nguoi_duyet, cccd, dien_thoai, dau_moi,
   ly_do_bo_hoc, bo_hoc_dot, bo_hoc_so_tien_cu, CONVERT(varchar(19), kt_bo_hoc_at, 120) AS kt_bo_hoc_at,
   CAST(CASE WHEN nop_kt_at IS NULL THEN 0 ELSE 1 END AS BIT) AS da_gui_kt,
@@ -1789,7 +1831,9 @@ const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, CONVERT(varchar(19), thoi_gian_kha
 function rowNopKt(hs, cfg) {
   const daDuyet = DA_DUYET_XONG.includes(hs.trang_thai);
   const t = tinhPhaiThu(hs, cfg);
-  const kGoc = khoanCua(giaHoSo(cfg, hs), GIA_KEY[hs.loai_hinh]);
+  const gGoc = giaHoSo(cfg, hs);
+  const kGoc = khoanCua(gGoc, GIA_KEY[hs.loai_hinh]);
+  if (gGoc?.chi_tiet?.kieu === KIEU_DAU_MOI && GIA_KEY[hs.loai_hinh]) kGoc.hoc_phi = hocPhiOto(gGoc.chi_tiet, GIA_KEY[hs.loai_hinh], hs);
   const giaGoc = kGoc.khong_co ? null : kGoc.bat.includes("hoc_phi") ? kGoc.hoc_phi : 0;
   const chietKhau = Number(hs.chiet_khau) || 0;
   const boHoc = hs.trang_thai === TRANG_THAI.BO_HOC;
@@ -1825,6 +1869,8 @@ function rowNopKt(hs, cfg) {
     so_tien: soTienThu,
     // chi tiết để kế toán đối chiếu
     gia_goc: giaGoc,
+    // ô tô: học phí theo mã tính tiền (hạng + TT / LK / CBNV hoặc mã riêng) -> kế toán thu
+    ma_tinh_tien: gGoc?.chi_tiet?.kieu === KIEU_DAU_MOI && GIA_KEY[hs.loai_hinh] ? maHieuLucOto(gGoc.chi_tiet, GIA_KEY[hs.loai_hinh], hs) : null,
     giam_tru: giaGoc !== null && t.hocPhi !== null && soTien(hs.tong_thu) === null ? giaGoc - t.hocPhi : 0,
     phi_kham: t.phiKham,
     phi_sh: t.phiSh,
@@ -2082,6 +2128,38 @@ function docGiaBody(body = {}, loai = "moto", cu = null) {
     if (n === null || !Number.isFinite(n) || n > 2000000000) throw httpError(400, `Số tiền không hợp lệ: ${ten}`);
     return n;
   };
+  // Ô tô theo đầu mối: body.dong = { gia_b2: { TT, LK, CBNV }, ... }, body.phi_hs, body.phi_sk, body.ghi_chu_dong = { "gia_b2_TT": "...", HS, SK }
+  if (loai === "oto" && (body.kieu === KIEU_DAU_MOI || (body.kieu === undefined && cu?.kieu === KIEU_DAU_MOI))) {
+    const phiHs = body.phi_hs !== undefined ? so(body.phi_hs, "TS · Phí hồ sơ") : cu?.phi_hs ?? null;
+    const phiSk = body.phi_sk !== undefined ? so(body.phi_sk, "TS · Phí sức khoẻ") : cu?.phi_sk ?? null;
+    const hang = {};
+    for (const h of HANG_THEO_LOAI.oto) {
+      const vao = body.dong?.[h] || {};
+      const lay = (ldm) => (vao[ldm] !== undefined ? so(vao[ldm], `${MA_HANG_OTO[h]}${ldm}`) : cu?.hang?.[h]?.[cotHocPhi(ldm)] ?? null);
+      hang[h] = {
+        hoc_phi: lay("TT"), hoc_phi_lk: lay("LK"), hoc_phi_cbnv: lay("CBNV"),
+        phi_sk: phiSk, phi_sh: null, phi_gplx: null, phi_khac: phiHs,
+      };
+    }
+    if (!HANG_THEO_LOAI.oto.some((h) => LOAI_DAU_MOI.some((l) => hang[h][cotHocPhi(l)] !== null))) throw httpError(400, "Chưa nhập học phí nào");
+    // dòng thêm: mã tính tiền riêng = hạng + loại tự đặt (vd C1 + KM = C1KM), học phí riêng
+    const vaoThem = body.dong_them !== undefined ? body.dong_them : cu?.dong_them || [];
+    const dongThem = [];
+    for (const [i, d] of (Array.isArray(vaoThem) ? vaoThem : []).entries()) {
+      const loaiDong = String(d?.loai || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 15);
+      if (!loaiDong && (d?.hoc_phi === null || d?.hoc_phi === undefined || d?.hoc_phi === "")) continue; // dòng trống
+      if (!HANG_THEO_LOAI.oto.includes(d?.hang)) throw httpError(400, `Dòng thêm ${i + 1}: chọn hạng`);
+      if (!loaiDong) throw httpError(400, `Dòng thêm ${i + 1}: nhập loại (chữ / số, vd KM)`);
+      if (LOAI_DAU_MOI.includes(loaiDong)) throw httpError(400, `Dòng thêm ${i + 1}: loại ${loaiDong} đã có sẵn — đặt tên khác`);
+      const ma = maDongThem({ hang: d.hang, loai: loaiDong });
+      if (dongThem.some((x) => maDongThem(x) === ma)) throw httpError(400, `Trùng mã tính tiền ${ma}`);
+      dongThem.push({ hang: d.hang, loai: loaiDong, hoc_phi: so(d.hoc_phi, ma), ghi_chu: String(d.ghi_chu || "").trim().slice(0, 200) || null });
+    }
+    const gc = body.ghi_chu_dong !== undefined ? body.ghi_chu_dong : cu?.ghi_chu_dong || {};
+    const ghiChuDong = Object.fromEntries(Object.entries(gc || {})
+      .map(([k, v]) => [String(k).slice(0, 30), String(v ?? "").trim().slice(0, 200)]).filter(([, v]) => v));
+    return { kieu: KIEU_DAU_MOI, khoan: ["hoc_phi", "phi_sk", "phi_khac"], hang, dong_them: dongThem, phi_hs: phiHs, phi_sk: phiSk, ghi_chu_dong: ghiChuDong, giam_tru_gplx: null };
+  }
   const khoan = Array.isArray(body.khoan) ? KHOAN_THU.filter((k) => body.khoan.includes(k)) : cu?.khoan || ["hoc_phi", "phi_sk"];
   if (!khoan.length) throw httpError(400, "Phải bật ít nhất 1 khoản thu");
   const hang = {};
@@ -2108,6 +2186,15 @@ function cotBangGia(ct, loai) {
 /** Mô tả 1 biểu giá: "A1 = 800.000đ (Học phí 620.000đ + Phí SK 180.000đ); ..." */
 function moTaBangGia(b) {
   const ct = b.chi_tiet;
+  if (ct?.kieu === KIEU_DAU_MOI) {
+    const phan = [];
+    for (const h of HANG_THEO_LOAI.oto) {
+      for (const l of LOAI_DAU_MOI) phan.push(`${MA_HANG_OTO[h]}${l} ${ct.hang?.[h]?.[cotHocPhi(l)] === null || ct.hang?.[h]?.[cotHocPhi(l)] === undefined ? "chưa có giá" : tienVn(ct.hang[h][cotHocPhi(l)])}`);
+    }
+    for (const d of ct.dong_them || []) phan.push(`${maDongThem(d)} ${d.hoc_phi === null ? "chưa có giá" : tienVn(d.hoc_phi)}`);
+    phan.push(`TSHS ${tienVn(ct.phi_hs || 0)}`, `TSSK ${tienVn(ct.phi_sk || 0)}`);
+    return phan.join("; ");
+  }
   const phan = HANG_THEO_LOAI[b.loai].map((h) => {
     const k = khoanCua({ chi_tiet: ct }, h);
     if (k.hoc_phi === null && ct.khoan.includes("hoc_phi")) return `${TEN_HANG_GIA[h]}: chưa có giá`;
@@ -2126,11 +2213,34 @@ function soSanhBangGia(cu, moi) {
   const tat = cu.chi_tiet.khoan.filter((k) => !moi.chi_tiet.khoan.includes(k));
   if (bat.length) ds.push(`Bật khoản thu: ${bat.map((k) => TEN_KHOAN[k]).join(", ")}`);
   if (tat.length) ds.push(`Tắt khoản thu: ${tat.map((k) => TEN_KHOAN[k]).join(", ")}`);
-  for (const h of HANG_THEO_LOAI[moi.loai]) {
-    for (const k of KHOAN_THU) {
-      const a = cu.chi_tiet.hang?.[h]?.[k] ?? null;
-      const b = moi.chi_tiet.hang?.[h]?.[k] ?? null;
-      if (a !== b) ds.push(`${TEN_HANG_GIA[h]} · ${TEN_KHOAN[k]}: ${tienVn(a)} → ${tienVn(b)}`);
+  if (moi.chi_tiet.kieu === KIEU_DAU_MOI || cu.chi_tiet.kieu === KIEU_DAU_MOI) {
+    // bảng giá ô tô theo đầu mối: so từng mã tính tiền
+    for (const h of HANG_THEO_LOAI.oto) {
+      for (const l of LOAI_DAU_MOI) {
+        const a = cu.chi_tiet.hang?.[h]?.[cotHocPhi(l)] ?? null;
+        const b = moi.chi_tiet.hang?.[h]?.[cotHocPhi(l)] ?? null;
+        if (a !== b) ds.push(`${MA_HANG_OTO[h]}${l}: ${tienVn(a)} → ${tienVn(b)}`);
+      }
+    }
+    for (const [k, ma] of [["phi_hs", "TSHS"], ["phi_sk", "TSSK"]]) {
+      if ((cu.chi_tiet[k] ?? null) !== (moi.chi_tiet[k] ?? null)) ds.push(`${ma}: ${tienVn(cu.chi_tiet[k])} → ${tienVn(moi.chi_tiet[k])}`);
+    }
+    const tenDong = (d) => maDongThem(d);
+    const cuThem = new Map((cu.chi_tiet.dong_them || []).map((d) => [tenDong(d), d]));
+    const moiThem = new Map((moi.chi_tiet.dong_them || []).map((d) => [tenDong(d), d]));
+    for (const [t, d] of moiThem) {
+      if (!cuThem.has(t)) ds.push(`Thêm dòng ${t}: ${tienVn(d.hoc_phi)}`);
+      else if ((cuThem.get(t).hoc_phi ?? null) !== (d.hoc_phi ?? null)) ds.push(`${t}: ${tienVn(cuThem.get(t).hoc_phi)} → ${tienVn(d.hoc_phi)}`);
+    }
+    for (const t of cuThem.keys()) if (!moiThem.has(t)) ds.push(`Xoá dòng ${t}`);
+    if (JSON.stringify(cu.chi_tiet.ghi_chu_dong || {}) !== JSON.stringify(moi.chi_tiet.ghi_chu_dong || {})) ds.push("Sửa ghi chú từng dòng");
+  } else {
+    for (const h of HANG_THEO_LOAI[moi.loai]) {
+      for (const k of KHOAN_THU) {
+        const a = cu.chi_tiet.hang?.[h]?.[k] ?? null;
+        const b = moi.chi_tiet.hang?.[h]?.[k] ?? null;
+        if (a !== b) ds.push(`${TEN_HANG_GIA[h]} · ${TEN_KHOAN[k]}: ${tienVn(a)} → ${tienVn(b)}`);
+      }
     }
   }
   if ((cu.chi_tiet.giam_tru_gplx ?? null) !== (moi.chi_tiet.giam_tru_gplx ?? null)) {
