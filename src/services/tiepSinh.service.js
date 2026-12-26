@@ -1506,6 +1506,11 @@ function tinhPhaiThu(hs, cfg) {
   const phiGplx = bat("phi_gplx") && !coGplxOto ? k.phi_gplx || 0 : 0;
   const phiKhac = bat("phi_khac") ? k.phi_khac || 0 : 0;
   const phiThem = phiSh + phiGplx + phiKhac;
+  // Ô tô (bảng giá theo mã): TSHS + TSSK do tiếp sinh thu tại quầy, không cộng sang kế toán;
+  // kế toán chỉ thu học phí theo mã (hạng + TT / LK / CBNV hoặc mã riêng)
+  if (g?.chi_tiet?.kieu === KIEU_DAU_MOI) {
+    return { tong: hocPhi, hocPhi, phiKham: 0, phiSh: 0, phiGplx: 0, phiKhac: 0, khoanBat: ["hoc_phi"], phiKhamTs: phiKham, phiHsTs: phiKhac };
+  }
   const chiTiet = { phiSh, phiGplx, phiKhac, khoanBat: k.bat };
   const nhapTay = soTien(hs.tong_thu);
   if (nhapTay !== null) {
@@ -1759,7 +1764,8 @@ async function chuyenPhiKham(id, body = {}, nguoi = null) {
   if (a.kt_thu_at) throw httpError(423, "Kế toán đã thu — không đổi khám sức khoẻ được");
   if (a.kham_suc_khoe !== KHAM_TRUNG_TAM) throw httpError(400, "Học viên không đóng phí khám sức khoẻ tại trung tâm");
   const cfg = await getCauHinh();
-  const phi = tinhPhaiThu(a, cfg).phiKham;
+  const tp = tinhPhaiThu(a, cfg);
+  const phi = tp.phiKhamTs ?? tp.phiKham;
   if (!phi) throw httpError(400, "Chưa có phí khám sức khoẻ trong bảng giá (Kế toán cài đặt)");
   const b = body.hinh_thuc === "hoan" ? null : await nguoiNhanHopLe(id, body.den_id);
   const gc = ghiChuThem(body);
