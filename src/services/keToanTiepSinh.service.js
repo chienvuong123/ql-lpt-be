@@ -13,7 +13,7 @@ const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
-const { ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
+const { locLoaiTs, ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const HINH_THUC = { tien_mat: "Tiền mặt", chuyen_khoan: "Chuyển khoản" };
 
@@ -140,7 +140,14 @@ const TRANG_THAI_SQL = {
 const NGUON_GUI_SQL = `(CASE WHEN h.nop_kt_dot IS NOT NULL THEN ISNULL((SELECT d.nguon FROM ${NOP_KT_TABLE} d WITH (NOLOCK) WHERE d.id = h.nop_kt_dot), 'tiep_sinh')
   WHEN h.nhap_vao_khoa = 1 THEN 'dao_tao' ELSE 'tiep_sinh' END)`;
 /** Điều kiện lọc theo bên gửi (query.nguon = tiep_sinh | dao_tao); không lọc -> "1 = 1" */
-const locNguon = (query = {}) => (["tiep_sinh", "dao_tao"].includes(query.nguon) ? `${NGUON_GUI_SQL} = '${query.nguon}'` : "1 = 1");
+// + query.loai = moto | oto: màn Kế toán Mô-tô / Ô-tô chỉ xem hồ sơ của loại xe đó
+const locNguon = (query = {}) => {
+  const dk = [];
+  if (["tiep_sinh", "dao_tao"].includes(query.nguon)) dk.push(`${NGUON_GUI_SQL} = '${query.nguon}'`);
+  const loai = locLoaiTs(query.loai, "h.hang");
+  if (loai) dk.push(loai);
+  return dk.length ? `(${dk.join(" AND ")})` : "1 = 1";
+};
 
 // Trạng thái từng hồ sơ: đã thu / thu thiếu (đã thu nhưng chưa đủ) / chờ thu (đã trình KT) / chưa trình KT
 const trangThaiThu = (r) =>
@@ -215,7 +222,7 @@ async function danhSach(query = {}) {
     base.push("h.dau_moi = @dm");
   }
   // Bên gửi: tiep_sinh | dao_tao (nhập DS hàng loạt ở Vào khóa)
-  if (["tiep_sinh", "dao_tao"].includes(query.nguon)) base.push(locNguon(query));
+  if (locNguon(query) !== "1 = 1") base.push(locNguon(query));
   // Lọc theo kỳ: Đã thu = có phiếu thu trong kỳ; Chưa thu = hồ sơ gửi/duyệt trong kỳ; DS học viên = gộp cả hai
   let daThuKy = TRANG_THAI_SQL.da_thu;
   let congNoKy = TRANG_THAI_SQL.cong_no;
@@ -562,10 +569,11 @@ const CHO_DUYET_DOT = `(CASE WHEN h.bo_hoc_dot = d.id THEN CASE WHEN h.kt_bo_hoc
 /** Trạng thái dòng trong đợt (JS, cùng logic CHO_DUYET_DOT) */
 const xongTrongDot = (hs, dotId) =>
   hs.bo_hoc_dot === dotId ? !!hs.kt_bo_hoc_at : hs.trang_thai === "bo_hoc" ? true : !!hs.kt_duyet_at;
-async function danhSachDot() {
+async function danhSachDot(query = {}) {
   await ensureTables();
   await dongBoPhaiThu();
   const pool = await connectSQL();
+  const loai = locLoaiTs(query.loai, "h.hang"); // màn Kế toán Mô-tô / Ô-tô: chỉ đếm HV của loại xe đó
   const r = await pool.request().query(`
     SELECT d.id, ISNULL(d.ma_dot, CONCAT('TS', FORMAT(d.created_at, 'yyMMddHHmmss'))) AS ma_dot, ISNULL(d.nguon, 'tiep_sinh') AS nguon, d.nguoi, d.ghi_chu,
       CONVERT(varchar(19), d.created_at, 120) AS created_at,
@@ -575,7 +583,7 @@ async function danhSachDot() {
       -- bỏ học đã duyệt: đợt vẫn giữ số tiền cũ lúc gửi
       ISNULL(SUM(CASE WHEN h.nop_kt_dot = d.id AND h.trang_thai <> 'bo_hoc' THEN CAST(h.nop_kt_so_tien AS BIGINT) ELSE 0 END), 0) AS tong_tien
     FROM ${NOP_KT_TABLE} d WITH (NOLOCK)
-    LEFT JOIN ${TABLE} h WITH (NOLOCK) ON h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id
+    LEFT JOIN ${TABLE} h WITH (NOLOCK) ON (h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id)${loai ? ` AND ${loai}` : ""}
     GROUP BY d.id, d.ma_dot, d.nguon, d.nguoi, d.ghi_chu, d.created_at
     HAVING COUNT(h.id) > 0
     ORDER BY CASE WHEN SUM(${CHO_DUYET_DOT}) > 0 THEN 0 ELSE 1 END, d.created_at DESC`);
@@ -625,18 +633,20 @@ async function layDot(pool, id) {
   return d.recordset[0];
 }
 
-async function chiTietDot(id) {
+async function chiTietDot(id, query = {}) {
   await ensureTables();
   const pool = await connectSQL();
   const dot = await layDot(pool, id);
+  const loai = locLoaiTs(query.loai, "h.hang");
+  const andLoai = loai ? ` AND ${loai}` : "";
   const [r, cfg, ph] = await Promise.all([
     pool.request().input("id", mssql.Int, Number(id))
-      .query(`SELECT ${DOT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE nop_kt_dot = @id OR bo_hoc_dot = @id ORDER BY duyet_at, id`),
+      .query(`SELECT ${DOT_COLUMNS} FROM ${TABLE} h WITH (NOLOCK) WHERE (nop_kt_dot = @id OR bo_hoc_dot = @id)${andLoai} ORDER BY duyet_at, id`),
     getCauHinh(),
     pool.request().input("id", mssql.Int, Number(id)).query(`
       SELECT p.id, p.ho_so_id, p.so_phieu, p.so_tien, p.hinh_thuc, p.ghi_chu, p.nguoi_thu, p.chi_tiet, CONVERT(varchar(19), p.created_at, 120) AS created_at
       FROM ${PHIEU_TABLE} p WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = p.ho_so_id
-      WHERE h.nop_kt_dot = @id OR h.bo_hoc_dot = @id ORDER BY p.id DESC`),
+      WHERE (h.nop_kt_dot = @id OR h.bo_hoc_dot = @id)${andLoai} ORDER BY p.id DESC`),
   ]);
   const phieu = ph.recordset.map((p) => ({ ...p, chi_tiet: docChiTietPhieu(p) }));
   const data = r.recordset.map((hs) => rowDot(hs, cfg, phieu, dot.id));
@@ -810,10 +820,11 @@ async function danhSachChuyenHang(query = {}) {
     pool.request().input("tt", mssql.VarChar(20), tt).query(`
       SELECT TOP 500 ${CH_COLUMNS}
       FROM ${CHUYEN_HANG_TABLE} c JOIN ${TABLE} h WITH (NOLOCK) ON h.id = c.ho_so_id ${DA_THU_APPLY}
-      WHERE (@tt IS NULL OR c.trang_thai = @tt)
+      WHERE (@tt IS NULL OR c.trang_thai = @tt)${locLoaiTs(query.loai, "h.hang") ? ` AND ${locLoaiTs(query.loai, "h.hang")}` : ""}
       ORDER BY CASE WHEN c.trang_thai = 'cho_duyet' THEN 0 ELSE 1 END, c.id DESC`),
-    pool.request().query(`SELECT COUNT(*) AS cho_duyet, ISNULL(SUM(CASE WHEN chan = 1 THEN 1 ELSE 0 END), 0) AS cho_thu_hoan
-      FROM ${CHUYEN_HANG_TABLE} WITH (NOLOCK) WHERE trang_thai = 'cho_duyet'`),
+    pool.request().query(`SELECT COUNT(*) AS cho_duyet, ISNULL(SUM(CASE WHEN c.chan = 1 THEN 1 ELSE 0 END), 0) AS cho_thu_hoan
+      FROM ${CHUYEN_HANG_TABLE} c WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = c.ho_so_id
+      WHERE c.trang_thai = 'cho_duyet'${locLoaiTs(query.loai, "h.hang") ? ` AND ${locLoaiTs(query.loai, "h.hang")}` : ""}`),
   ]);
   return { data: r.recordset.map(boAnh), ...dem.recordset[0] };
 }
