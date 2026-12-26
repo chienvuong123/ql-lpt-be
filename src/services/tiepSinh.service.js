@@ -799,6 +799,23 @@ async function getDetail(id) {
   return { ...row, lich_su: logs.recordset, khoa_da_vao: vaoKhoa, lop_vao_khoa: lop, ho_so_trung: trung };
 }
 
+
+// ─── Lọc theo luồng Tiếp sinh: mô tô (A1, A, A.02 — kể cả chưa chọn hạng) / ô tô (B, B1, B2, C, C1) ───
+const HANG_OTO_SQL = "('B','B1','B2','C','C1')";
+/** Điều kiện SQL theo loai (moto | oto) trên cột hạng; loai khác -> null (không lọc) */
+function locLoaiTs(loai, col = "hang") {
+  if (loai === "oto") return `UPPER(ISNULL(${col}, '')) IN ${HANG_OTO_SQL}`;
+  if (loai === "moto") return `UPPER(ISNULL(${col}, '')) NOT IN ${HANG_OTO_SQL}`;
+  return null;
+}
+/** Bảng hồ sơ đã xoá chỉ lưu loại hình -> nhận ô tô theo "Hạng B..." / "Hạng C..." */
+function locLoaiXoa(loai) {
+  const oto = "(ISNULL(loai_hinh, '') LIKE N'Hạng B%' OR ISNULL(loai_hinh, '') LIKE N'Hạng C%')";
+  if (loai === "oto") return oto;
+  if (loai === "moto") return `NOT ${oto}`;
+  return null;
+}
+
 async function list(query = {}) {
   await ensureTables();
   const pool = await connectSQL();
@@ -828,6 +845,7 @@ async function list(query = {}) {
     req.input("hang", mssql.NVarChar(10), String(query.hang));
     where.push("hang = @hang");
   }
+  if (locLoaiTs(query.loai)) where.push(locLoaiTs(query.loai));
   if (query.nguon) {
     req.input("nguon", mssql.VarChar(20), String(query.nguon));
     where.push("nguon = @nguon");
@@ -864,6 +882,11 @@ async function thongKe(query = {}) {
   const soNgay = Math.min(90, Math.max(1, parseInt(query.so_ngay, 10) || 7));
   // kỳ của các thẻ số liệu (1 / 7 / 14 / 30 ngày, tính đến hết hôm nay)
   const ky = Math.min(90, Math.max(1, parseInt(query.ky, 10) || 1));
+  // Luồng mô tô / ô tô: chỉ tính hồ sơ của luồng đó
+  const fl = locLoaiTs(query.loai);
+  const T = fl ? `(SELECT * FROM ${TS_TABLE} WITH (NOLOCK) WHERE ${fl}) ts_` : `${TS_TABLE} WITH (NOLOCK)`;
+  const flx = locLoaiXoa(query.loai);
+  const X = flx ? `(SELECT * FROM ${XOA_TABLE} WITH (NOLOCK) WHERE ${flx}) x_` : `${XOA_TABLE} WITH (NOLOCK)`;
 
   const r = await pool
     .request()
@@ -899,9 +922,9 @@ async function thongKe(query = {}) {
         SUM(CASE WHEN (trang_thai = 'can_bo_sung' OR can_bo_sung_sau = 1) AND thoi_gian_khai >= @k0 AND thoi_gian_khai < @d1 THEN 1 ELSE 0 END) AS ky_can_bo_sung_moi,
         SUM(CASE WHEN duyet_at >= @k0 AND duyet_at < @d1 THEN 1 ELSE 0 END) AS ky_da_duyet,
         SUM(CASE WHEN duyet_at >= @p0 AND duyet_at < @k0 THEN 1 ELSE 0 END) AS ky_da_duyet_truoc,
-        (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE xoa_at >= @k0 AND xoa_at < @d1) AS ky_da_xoa,
-        (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE xoa_at >= @p0 AND xoa_at < @k0) AS ky_da_xoa_truoc
-      FROM ${TS_TABLE} WITH (NOLOCK);
+        (SELECT COUNT(*) FROM ${X} WHERE xoa_at >= @k0 AND xoa_at < @d1) AS ky_da_xoa,
+        (SELECT COUNT(*) FROM ${X} WHERE xoa_at >= @p0 AND xoa_at < @k0) AS ky_da_xoa_truoc
+      FROM ${T};
 
       -- 1: biểu đồ theo ngày
       ;WITH days AS (
@@ -909,9 +932,9 @@ async function thongKe(query = {}) {
         UNION ALL SELECT DATEADD(day, 1, ngay) FROM days WHERE ngay < @d
       )
       SELECT CONVERT(varchar(10), days.ngay, 23) AS ngay,
-        (SELECT COUNT(*) FROM ${TS_TABLE} WITH (NOLOCK) WHERE CAST(thoi_gian_khai AS DATE) = days.ngay) AS tong,
-        (SELECT COUNT(*) FROM ${TS_TABLE} WITH (NOLOCK) WHERE CAST(duyet_at AS DATE) = days.ngay) AS da_xu_ly,
-        (SELECT COUNT(*) FROM ${XOA_TABLE} WITH (NOLOCK) WHERE CAST(xoa_at AS DATE) = days.ngay) AS da_xoa
+        (SELECT COUNT(*) FROM ${T} WHERE CAST(thoi_gian_khai AS DATE) = days.ngay) AS tong,
+        (SELECT COUNT(*) FROM ${T} WHERE CAST(duyet_at AS DATE) = days.ngay) AS da_xu_ly,
+        (SELECT COUNT(*) FROM ${X} WHERE CAST(xoa_at AS DATE) = days.ngay) AS da_xoa
       FROM days OPTION (MAXRECURSION 100);
 
       -- 2: tỷ lệ xử lý hồ sơ khai trong kỳ (cùng kỳ với các thẻ), theo trạng thái HIỂN THỊ:
@@ -921,7 +944,7 @@ async function thongKe(query = {}) {
         SUM(CASE WHEN trang_thai = 'can_bo_sung' OR (trang_thai IN ('da_duyet','da_in') AND can_bo_sung_sau = 1) THEN 1 ELSE 0 END) AS can_bo_sung,
         SUM(CASE WHEN trang_thai = 'cho_duyet' THEN 1 ELSE 0 END) AS cho_duyet,
         SUM(CASE WHEN trang_thai NOT IN ('da_duyet','da_in','can_bo_sung','cho_duyet') THEN 1 ELSE 0 END) AS khac
-      FROM ${TS_TABLE} WITH (NOLOCK)
+      FROM ${T}
       WHERE thoi_gian_khai >= @k0 AND thoi_gian_khai < @d1;
 
       -- 3: hàng đợi chờ duyệt (theo thời gian nộp)
@@ -931,7 +954,7 @@ async function thongKe(query = {}) {
           CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai,
           DATEDIFF(second, thoi_gian_khai, GETDATE()) AS cho_giay,
           ROW_NUMBER() OVER (PARTITION BY an_hang_doi ORDER BY thoi_gian_khai ASC, id ASC) AS rn
-        FROM ${TS_TABLE} WITH (NOLOCK)
+        FROM ${T}
         WHERE trang_thai = 'cho_duyet'
       ) q WHERE rn <= 30
       ORDER BY an_hang_doi ASC, thoi_gian_khai ASC, id ASC;
@@ -1814,6 +1837,7 @@ async function danhSachNopKeToan(query = {}) {
   const boHocCho = `(trang_thai = '${TRANG_THAI.BO_HOC}' AND bo_hoc_dot IS NULL AND duyet_at IS NOT NULL
     AND ((bo_hoc_at >= CONVERT(date, @tu, 23) AND bo_hoc_at < DATEADD(day, 1, CONVERT(date, @den, 23)))${ids.length ? ` OR id IN (${ids.join(",")})` : ""}))`;
   const where = [`((nop_kt_at IS NULL AND (${daDuyetTrongKy}${chonTay})) OR ${boHocCho})`];
+  if (locLoaiTs(query.loai)) where.push(locLoaiTs(query.loai));
   const [r, cfg] = await Promise.all([
     req.query(`SELECT ${NOP_KT_COLUMNS} FROM ${TS_TABLE} WITH (NOLOCK) WHERE ${where.join(" AND ")} ORDER BY CASE WHEN duyet_at IS NULL THEN 1 ELSE 0 END, duyet_at, id`),
     getCauHinh(),
@@ -1928,7 +1952,7 @@ async function danhSachDaXoa(query = {}) {
       CONVERT(varchar(19), thoi_gian_khai, 120) AS thoi_gian_khai,
       CONVERT(varchar(19), xoa_at, 120) AS xoa_at
     FROM ${XOA_TABLE} WITH (NOLOCK)
-    WHERE xoa_at >= DATEADD(day, 1 - @ky, CAST(GETDATE() AS DATE))
+    WHERE xoa_at >= DATEADD(day, 1 - @ky, CAST(GETDATE() AS DATE))${locLoaiXoa(query.loai) ? ` AND ${locLoaiXoa(query.loai)}` : ""}
     ORDER BY xoa_at DESC`);
   return r.recordset;
 }
@@ -1967,6 +1991,8 @@ async function xoaDauMoi(ten) {
 // ─── Cấu hình ─────────────────────────────────────
 const CFG_KEYS = [
   "google_form_url", "spreadsheet_id", "gid", "dia_diem_hoc_mac_dinh", "apps_script_url", "apps_script_key",
+  // Form / Sheet riêng cho học viên ô tô tự khai
+  "google_form_url_oto", "spreadsheet_id_oto", "gid_oto", "apps_script_url_oto", "apps_script_key_oto",
 ];
 
 async function getCauHinh() {
@@ -2266,10 +2292,11 @@ async function saveCauHinh(body = {}) {
   await ensureTables();
   const pool = await connectSQL();
   const data = { ...body };
-  if (data.spreadsheet_id !== undefined) {
-    const { id, gid } = extractSpreadsheet(data.spreadsheet_id);
-    data.spreadsheet_id = id;
-    if (gid && !data.gid) data.gid = gid;
+  for (const sau of ["", "_oto"]) {
+    if (data[`spreadsheet_id${sau}`] === undefined) continue;
+    const { id, gid } = extractSpreadsheet(data[`spreadsheet_id${sau}`]);
+    data[`spreadsheet_id${sau}`] = id;
+    if (gid && !data[`gid${sau}`]) data[`gid${sau}`] = gid;
   }
   for (const k of CFG_KEYS) {
     if (data[k] === undefined) continue;
@@ -2293,6 +2320,20 @@ function findCol(header, tests) {
 function docHangGplx(v) {
   const h = String(v || "").normalize("NFC").replace(/hạng|gplx/gi, "").replace(/[\s.]/g, "").toUpperCase();
   return /^[A-F][A-Z0-9]{0,3}$/.test(h) ? h : undefined;
+}
+
+/**
+ * Lựa chọn "Lựa chọn loại hình học" trên form -> loại hình của hệ thống.
+ * Form ô tô: "Hạng B01" = B1 số tự động, "Hạng B" = B2 số sàn, "Hạng C1" = C1 tải. Mô tô giữ nguyên.
+ */
+function chuanLoaiHinhForm(v) {
+  const t = String(v || "").normalize("NFC").trim();
+  if (!t || GIA_KEY[t]) return t;
+  const g = t.toUpperCase().replace(/HẠNG|\s|\./g, "");
+  if (/^B0?1$/.test(g) || /số tự động/i.test(t)) return "Hạng B1 - Ô tô số tự động";
+  if (/^B2?$/.test(g) || /số sàn/i.test(t)) return "Hạng B2 - Ô tô số sàn";
+  if (/^C1$/.test(g) || /ô tô tải/i.test(t)) return "Hạng C1 - Ô tô tải";
+  return t;
 }
 
 function parseSheetRows(rawData) {
@@ -2334,7 +2375,7 @@ function parseSheetRows(rawData) {
       const hoTen = cell(row, idx.hoTen);
       if (!hoTen || /họ (và )?tên/i.test(hoTen) || hoTen.includes(";")) return null;
       const ngaySinhRaw = row[idx.ngaySinh];
-      const loaiHinh = cell(row, idx.hang);
+      const loaiHinh = chuanLoaiHinhForm(cell(row, idx.hang));
       const ksk = cell(row, idx.khamSucKhoe);
       const ghiChu = cell(row, idx.ghiChu);
       const tongThu = cell(row, idx.tongThu);
@@ -2366,7 +2407,7 @@ function parseSheetRows(rawData) {
     .filter(Boolean);
 }
 
-async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
+async function importRows(rows, { tuNgay = null, nguoi = null, oto = false } = {}) {
   await ensureTables();
   const pool = await connectSQL();
   const cfg = await getCauHinh();
@@ -2382,7 +2423,11 @@ async function importRows(rows, { tuNgay = null, nguoi = null } = {}) {
     try {
       const { thoi_gian_khai, nguon_ref, ...fields } = row;
       const data = cleanPayload(fields);
-      if (!data.hang) data.hang = "A1";
+      if (!data.hang) {
+        // form ô tô bỏ trống loại hình -> mặc định B2 (số sàn); mô tô -> A1
+        data.hang = oto ? "B2" : "A1";
+        if (oto && !data.loai_hinh) data.loai_hinh = "Hạng B2 - Ô tô số sàn";
+      }
       if (!data.khoa_hoc) data.khoa_hoc = khoaHocMacDinh(data.hang);
       if (!data.dia_diem_hoc && cfg.dia_diem_hoc_mac_dinh) data.dia_diem_hoc = cfg.dia_diem_hoc_mac_dinh;
 
@@ -2489,38 +2534,67 @@ async function fetchAppsScript(url, key, gid) {
   return data.values;
 }
 
-async function dongBoGoogleSheet({ tu_ngay } = {}, nguoi = null) {
-  const cfg = await getCauHinh();
-  if (!cfg.spreadsheet_id && !cfg.apps_script_url) {
-    throw httpError(400, "Chưa cấu hình Google Sheet nhận dữ liệu HV khai báo (mục Cấu hình)");
-  }
-  let raw;
+/** Nguồn Google Sheet theo luồng: "" = mô tô, "_oto" = ô tô */
+const nguonSheet = (cfg, sau) => ({
+  spreadsheet_id: cfg[`spreadsheet_id${sau}`], gid: cfg[`gid${sau}`],
+  apps_script_url: cfg[`apps_script_url${sau}`], apps_script_key: cfg[`apps_script_key${sau}`],
+});
+const coNguon = (n) => !!(n.spreadsheet_id || n.apps_script_url);
+
+/** Đọc dữ liệu 1 sheet: Apps Script -> Google API (tài khoản máy chủ) -> CSV công khai */
+async function docSheet(n) {
   let asErr = null;
-  if (cfg.apps_script_url) {
+  if (n.apps_script_url) {
     try {
-      raw = await fetchAppsScript(cfg.apps_script_url, cfg.apps_script_key, cfg.gid);
+      return await fetchAppsScript(n.apps_script_url, n.apps_script_key, n.gid);
     } catch (e) {
       asErr = e;
-      if (!cfg.spreadsheet_id) throw httpError(400, `Không đọc được Google Sheet qua Apps Script: ${e.message}`);
+      if (!n.spreadsheet_id) throw new Error(`Không đọc được Google Sheet qua Apps Script: ${e.message}`);
     }
   }
-  if (!raw) try {
-    raw = await googleSheetService.fetchRawValues(cfg.spreadsheet_id, cfg.gid || null);
+  try {
+    return await googleSheetService.fetchRawValues(n.spreadsheet_id, n.gid || null);
   } catch (apiErr) {
     // Tài khoản Google của máy chủ lỗi (vd token hết hạn) -> đọc bản CSV công khai của sheet
     try {
-      raw = await fetchPublicCsv(cfg.spreadsheet_id, cfg.gid);
+      return await fetchPublicCsv(n.spreadsheet_id, n.gid);
     } catch (csvErr) {
-      throw httpError(
-        400,
+      throw new Error(
         `Không đọc được Google Sheet (${asErr ? `Apps Script: ${asErr.message}; ` : ""}API: ${apiErr.message}; link công khai: ${csvErr.message}). ` +
           "Hãy chia sẻ sheet \"Bất kỳ ai có đường liên kết - Người xem\" hoặc cấp lại quyền Google cho máy chủ.",
       );
     }
   }
-  const rows = parseSheetRows(raw);
-  if (!rows.length) throw httpError(400, "Google Sheet không có dữ liệu hoặc không tìm thấy cột Họ và tên");
-  return importRows(rows, { tuNgay: tu_ngay || todayStr(), nguoi });
+}
+
+/** Đồng bộ HV tự khai từ Google Sheet mô tô + Google Sheet ô tô (nguồn nào đã cấu hình) */
+async function dongBoGoogleSheet({ tu_ngay } = {}, nguoi = null) {
+  const cfg = await getCauHinh();
+  const ds = [
+    { luong: "moto", ten: "Mô tô", n: nguonSheet(cfg, ""), oto: false },
+    { luong: "oto", ten: "Ô tô", n: nguonSheet(cfg, "_oto"), oto: true },
+  ].filter((x) => coNguon(x.n));
+  if (!ds.length) throw httpError(400, "Chưa cấu hình Google Sheet nhận dữ liệu HV khai báo (mục Cấu hình)");
+
+  const tong = { tong_dong: 0, them_moi: 0, bo_sung: 0, bo_qua_cu: 0, bo_qua_trung: 0, bo_qua_da_xoa: 0, trung_cccd: 0, loi: [], nguon: [] };
+  for (const x of ds) {
+    try {
+      const raw = await docSheet(x.n);
+      const rows = parseSheetRows(raw);
+      // Sheet mới chỉ có dòng tiêu đề (chưa ai khai) -> không phải lỗi
+      const coTieuDe = (raw || []).some((r) => (r || []).some((c) => /họ (và )?tên/i.test(String(c || "").normalize("NFC"))));
+      if (!rows.length && !coTieuDe) throw new Error("Google Sheet không có dữ liệu hoặc không tìm thấy cột Họ và tên");
+      const r = await importRows(rows, { tuNgay: tu_ngay || todayStr(), nguoi, oto: x.oto });
+      for (const k of ["tong_dong", "them_moi", "bo_sung", "bo_qua_cu", "bo_qua_trung", "bo_qua_da_xoa", "trung_cccd"]) tong[k] += r[k] || 0;
+      tong.loi.push(...r.loi.map((e) => `[${x.ten}] ${e}`));
+      tong.nguon.push({ luong: x.luong, ten: x.ten, ok: true, them_moi: r.them_moi, bo_sung: r.bo_sung, tong_dong: r.tong_dong });
+    } catch (e) {
+      tong.nguon.push({ luong: x.luong, ten: x.ten, ok: false, loi: e.message });
+    }
+  }
+  // Mọi nguồn đều lỗi -> báo lỗi như trước
+  if (tong.nguon.every((x) => !x.ok)) throw httpError(400, tong.nguon.map((x) => `${x.ten}: ${x.loi}`).join(" | "));
+  return tong;
 }
 
 let _autoRunning = false;
@@ -2529,8 +2603,9 @@ async function dongBoTuDong() {
   _autoRunning = true;
   try {
     const cfg = await getCauHinh();
-    if (!cfg.spreadsheet_id && !cfg.apps_script_url) return null;
+    if (!coNguon(nguonSheet(cfg, "")) && !coNguon(nguonSheet(cfg, "_oto"))) return null;
     const result = await dongBoGoogleSheet({ tu_ngay: todayStr(-7) }, "Tự động");
+    for (const x of result.nguon.filter((n) => !n.ok)) console.error(`[tiepSinh] Đồng bộ form ${x.ten} lỗi:`, x.loi);
     if (result.them_moi || result.bo_sung) {
       console.log(`[tiepSinh] Đồng bộ form: +${result.them_moi} mới, ${result.bo_sung} bổ sung`);
     }
@@ -2594,5 +2669,5 @@ module.exports = {
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
+  _internal: { parseSheetRows, docSheet, nguonSheet, ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
 };
