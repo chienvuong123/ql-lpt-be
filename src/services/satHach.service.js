@@ -97,23 +97,38 @@ const danhGiaThiSinh = (row) => {
 const PHAN_KEYS = ["ly_thuyet", "mo_phong", "sa_hinh", "duong_truong"];
 
 /**
- * Thi lại: phần không phải thi ở kỳ này nhưng đã đạt ở kỳ trước (cùng CCCD) → bảo lưu, kèm kỳ đã đạt.
+ * Thi lại: phần đã ĐẠT ở kỳ trước (cùng CCCD, trong vòng 1 năm) → các kỳ sau bảo lưu kết quả đạt,
+ * kể cả khi kỳ sau vẫn xếp phần đó vào nội dung (hiện "Chưa thi" / "Dừng thi") hoặc không xếp (không thi).
+ * Phần thi lại có điểm ở kỳ này (đạt / trượt) giữ nguyên. Sau đó tính lại kết quả chung.
  * lichSuTheoCmt: Map CCCD → các lần thi đã đánh giá, kỳ mới nhất trước.
  */
+const BAO_LUU_NGAY = 365;
+const CO_THE_BAO_LUU = [TRANG_THAI.KHONG_THI, TRANG_THAI.CHUA_THI, TRANG_THAI.DUNG_THI];
+const soNgay = (a, b) => (new Date(a) - new Date(b)) / 86400000;
+
 const ganBaoLuu = (row, ngaySh, lichSuTheoCmt) => {
   const lichSu = (lichSuTheoCmt.get(row.so_cmt) || []).filter((h) => h.ma_ky_sh !== row.ma_ky_sh && h.ngay_sh < ngaySh);
   if (lichSu.length === 0) return row;
   const kq = { ...row };
+  let coBaoLuu = false;
   for (const key of PHAN_KEYS) {
-    if (kq[key].trang_thai !== TRANG_THAI.KHONG_THI) continue;
-    const truoc = lichSu.find((h) => h[key].trang_thai === TRANG_THAI.DAT);
+    if (!kq[key] || !CO_THE_BAO_LUU.includes(kq[key].trang_thai)) continue;
+    const truoc = lichSu.find((h) => h[key]?.trang_thai === TRANG_THAI.DAT && (!ngaySh || !h.ngay_sh || soNgay(ngaySh, h.ngay_sh) <= BAO_LUU_NGAY));
     if (!truoc) continue;
+    coBaoLuu = true;
     kq[key] = {
       ...kq[key],
       trang_thai: TRANG_THAI.BAO_LUU,
       dat_truoc: { ma_ky_sh: truoc.ma_ky_sh, ten_ky_sh: truoc.ten_ky_sh, ngay_sh: truoc.ngay_sh, diem: truoc[key].diem },
     };
   }
+  if (!coBaoLuu) return kq;
+  // Kết quả chung: trượt phần nào -> Trượt; mọi phần phải thi đều Đạt / Bảo lưu -> Đạt; còn lại chưa hoàn thành
+  const ds = PHAN_KEYS.map((k) => kq[k]).filter(Boolean);
+  const canXet = ds.filter((x) => x.bat_buoc || x.trang_thai === TRANG_THAI.BAO_LUU);
+  if (ds.some((x) => x.trang_thai === TRANG_THAI.TRUOT)) kq.ket_qua = TRANG_THAI.TRUOT;
+  else if (canXet.length && canXet.every((x) => [TRANG_THAI.DAT, TRANG_THAI.BAO_LUU].includes(x.trang_thai))) kq.ket_qua = TRANG_THAI.DAT;
+  else kq.ket_qua = TRANG_THAI.CHUA_HOAN_THANH;
   return kq;
 };
 
