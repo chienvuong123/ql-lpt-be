@@ -71,9 +71,9 @@ const getThongKeCacKy = async (req, res, next) => {
 
 const getLichSu = async (req, res, next) => {
   try {
-    const { so_cmt, ma_dk } = req.query;
+    const { so_cmt, ma_dk, loai } = req.query;
     if (!so_cmt && !ma_dk) return responseHelper.success(res, [], "Thiếu CCCD hoặc mã đăng ký");
-    const data = await service.getLichSu({ soCmt: so_cmt, maDk: ma_dk });
+    const data = await service.getLichSu({ soCmt: so_cmt, maDk: ma_dk, loai });
     return responseHelper.success(res, data, "Lấy lịch sử sát hạch thành công");
   } catch (error) {
     next(error);

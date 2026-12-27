@@ -112,7 +112,7 @@ const CO_THE_BAO_LUU = [TRANG_THAI.KHONG_THI, TRANG_THAI.CHUA_THI, TRANG_THAI.DU
 const soNgay = (a, b) => (new Date(a) - new Date(b)) / 86400000;
 
 const ganBaoLuu = (row, ngaySh, lichSuTheoCmt) => {
-  const lichSu = (lichSuTheoCmt.get(row.so_cmt) || []).filter((h) => h.ma_ky_sh !== row.ma_ky_sh && h.ngay_sh < ngaySh);
+  const lichSu = (lichSuTheoCmt.get(khoaLichSu(row)) || []).filter((h) => h.ma_ky_sh !== row.ma_ky_sh && h.ngay_sh < ngaySh);
   if (lichSu.length === 0) return row;
   const kq = { ...row };
   let coBaoLuu = false;
@@ -137,12 +137,17 @@ const ganBaoLuu = (row, ngaySh, lichSuTheoCmt) => {
   return kq;
 };
 
+// Lịch sử / bảo lưu tách theo loại xe: cùng CCCD nhưng thi mô tô và ô tô là 2 hồ sơ khác nhau
+const loaiXe = (hang) => (/^\s*A/i.test(String(hang || "")) ? "moto" : "oto");
+const khoaLichSu = (r) => `${r.so_cmt}|${loaiXe(r.hang_gplx)}`;
+
 const nhomTheoCmt = (rows) => {
   const map = new Map();
   for (const r of rows) {
     if (!r.so_cmt) continue;
-    if (!map.has(r.so_cmt)) map.set(r.so_cmt, []);
-    map.get(r.so_cmt).push(r);
+    const k = khoaLichSu(r);
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(r);
   }
   return map;
 };
@@ -387,9 +392,9 @@ const getThongKeCacKy = async (limit = 5, denKy = null, loai = null) => {
     .reverse();
 };
 
-const getLichSu = async ({ soCmt, maDk }) => {
+const getLichSu = async ({ soCmt, maDk, loai = null }) => {
   await repository.createTableIfNotExists();
-  const rows = (await repository.getLichSu({ soCmt, maDk })).map(danhGiaThiSinh);
+  const rows = (await repository.getLichSu({ soCmt, maDk })).map(danhGiaThiSinh).filter(theoLoai(loai));
   const lichSuTheoCmt = nhomTheoCmt(rows);
   return rows.map((r) => ganBaoLuu(r, r.ngay_sh, lichSuTheoCmt));
 };
