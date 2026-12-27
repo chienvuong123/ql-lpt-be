@@ -212,6 +212,21 @@ module.exports = {
       next(err);
     }
   },
+  // Biểu mẫu nào trong thư mục biểu mẫu đã được sửa khác bản gốc
+  mauDaSua: wrap(() => mauDon.mauDaSua(), "Lấy trạng thái biểu mẫu thành công"),
+  // Cài đặt đường dẫn biểu mẫu (thư mục / từng file trên máy chủ) — chỉ admin
+  caiDatMau: wrap((req) => {
+    canAdmin(req, "cài đặt biểu mẫu");
+    return mauDon.layCaiDatMau();
+  }, "Lấy cài đặt biểu mẫu thành công"),
+  quetThuMucMau: wrap((req) => {
+    canAdmin(req, "cài đặt biểu mẫu");
+    return { ds_file: mauDon.quetThuMuc(req.body?.thu_muc) };
+  }, "Đã quét thư mục"),
+  luuCaiDatMau: wrap((req) => {
+    canAdmin(req, "cài đặt biểu mẫu");
+    return mauDon.luuCaiDatMau(req.body);
+  }, "Đã lưu cài đặt biểu mẫu"),
   importExcel: async (req, res, next) => {
     try {
       if (!req.file) return res.status(400).json({ success: false, message: "Vui lòng chọn file Excel" });

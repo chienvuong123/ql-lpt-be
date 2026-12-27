@@ -15,3 +15,6 @@ token.json
 docs/ARCHITECTURE_GUIDE.md
 .ai_rules
 .tessdata
+
+# Biểu mẫu in do người dùng tự sửa (src/services/tiepSinhMauDon.service.js)
+/bieu-mau/

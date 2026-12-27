@@ -15,6 +15,154 @@ const path = require("path");
 const JSZip = require("jszip");
 
 const TEMPLATE_DIR = path.join(__dirname, "..", "templates", "tiep-sinh");
+/**
+ * Thư mục biểu mẫu người dùng tự sửa (ngoài mã nguồn, không bị git ghi đè): mặc định quan_ly_be/bieu-mau,
+ * đổi bằng BIEU_MAU_DIR trong .env. Có file cùng tên ở đây -> in theo file đó (đọc lại mỗi lần in, sửa xong có hiệu lực ngay);
+ * xoá file -> lần khởi động sau chép lại mẫu gốc.
+ */
+const BIEU_MAU_DIR = process.env.BIEU_MAU_DIR || path.join(__dirname, "..", "..", "bieu-mau");
+const HUONG_DAN = `THU MUC BIEU MAU IN HO SO TIEP SINH
+====================================
+- Mo file .docx trong thu muc nay bang Word, sua noi dung roi Luu (giu nguyen ten file).
+- Lan in tiep theo phan mem se in theo file da sua (khong can khoi dong lai).
+- GIU NGUYEN chu dau cac dong phan mem tu dien du lieu, vi du: "Ho va ten hoc vien:", "Dia chi:", "So CCCD:",
+  "Ngay thang nam sinh", "To Tiep Sinh", "Toi la:", "So Can cuoc", "Ngay cap", "De nghi cho toi", "BEN B", "Dien thoai lien he"...
+  Doi chu nay thi dong do se khong tu dien nua.
+- Muon quay ve mau goc: xoa file, khoi dong lai phan mem (se chep lai mau goc).
+
+Danh sach file:
+  phieu_xac_nhan_a1.docx / phieu_xac_nhan_a.docx : Phieu xac nhan hoc vien (hang A1 / A)
+  don_de_nghi.docx                             : Don de nghi hoc lai xe
+  tu_hoc_a1.docx / tu_hoc_a.docx               : Don dang ky tu hoc ly thuyet (hang A1 / A)
+  hop_dong_a1.docx / hop_dong_a.docx           : Hop dong dao tao (hang A1 / A)
+`;
+function chuanBiThuMucMau() {
+  try {
+    fs.mkdirSync(BIEU_MAU_DIR, { recursive: true });
+    for (const { file } of Object.values(MAU_DON)) {
+      const dich = path.join(BIEU_MAU_DIR, file);
+      if (!fs.existsSync(dich)) fs.copyFileSync(path.join(TEMPLATE_DIR, file), dich);
+    }
+    fs.writeFileSync(path.join(BIEU_MAU_DIR, "HUONG_DAN.txt"), HUONG_DAN);
+  } catch (e) {
+    console.warn("[BieuMau] Không tạo được thư mục biểu mẫu:", BIEU_MAU_DIR, e.message);
+  }
+}
+// ─── Cài đặt đường dẫn biểu mẫu (màn In hồ sơ -> nút cài đặt, chỉ admin) ─────────────────
+// Lưu ở tiep_sinh_cau_hinh, khoá "bieu_mau": { thu_muc, file: { <mã mẫu>: tên file trong thư mục hoặc đường dẫn đầy đủ } }
+// Thứ tự lấy file: file chọn riêng -> thư mục đã cài (cùng tên file mẫu) -> thư mục bieu-mau mặc định -> mẫu gốc trong mã nguồn.
+const mssql = require("mssql");
+const connectSQL = require("../configs/sql");
+const CFG_TABLE = "tiep_sinh_cau_hinh";
+const CFG_KHOA = "bieu_mau";
+const TEN_MAU = {
+  phieu_xac_nhan_a1: "Phiếu xác nhận học viên - hạng A1",
+  phieu_xac_nhan_a: "Phiếu xác nhận học viên - hạng A",
+  don_de_nghi: "Đơn đề nghị học lái xe",
+  tu_hoc_a1: "Đơn đăng ký tự học lý thuyết - hạng A1",
+  tu_hoc_a: "Đơn đăng ký tự học lý thuyết - hạng A",
+  hop_dong_a1: "Hợp đồng đào tạo - hạng A1",
+  hop_dong_a: "Hợp đồng đào tạo - hạng A",
+};
+const loiMau = (msg) => Object.assign(new Error(msg), { status: 400, statusCode: 400 });
+
+async function docCauHinhMau() {
+  try {
+    const pool = await connectSQL();
+    const r = await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).query(`SELECT gia_tri FROM ${CFG_TABLE} WHERE khoa = @k`);
+    const v = JSON.parse(r.recordset[0]?.gia_tri || "{}");
+    return { thu_muc: typeof v.thu_muc === "string" ? v.thu_muc : "", file: v.file && typeof v.file === "object" ? v.file : {} };
+  } catch {
+    return { thu_muc: "", file: {} };
+  }
+}
+const laDocx = (f) => /\.docx$/i.test(f) && !path.basename(f).startsWith("~$");
+/** Các đường dẫn thử lần lượt cho 1 mẫu (theo cấu hình) */
+function ungVien(cfg, ma) {
+  const file = MAU_DON[ma].file;
+  const ds = [];
+  const rieng = String(cfg.file?.[ma] || "").trim();
+  if (rieng) ds.push({ p: path.isAbsolute(rieng) ? rieng : path.join(cfg.thu_muc || BIEU_MAU_DIR, rieng), nguon: "rieng" });
+  if (cfg.thu_muc) ds.push({ p: path.join(cfg.thu_muc, file), nguon: "thu_muc" });
+  ds.push({ p: path.join(BIEU_MAU_DIR, file), nguon: "mac_dinh" });
+  return ds;
+}
+/** File mẫu đang dùng (đọc lại mỗi lần in -> sửa file xong có hiệu lực ngay) */
+async function timFileMau(ma, cfg) {
+  const c = cfg || (await docCauHinhMau());
+  for (const u of ungVien(c, ma)) {
+    try {
+      const buf = fs.readFileSync(u.p);
+      if (buf.length) return { buf, duong_dan: u.p, nguon: u.nguon };
+    } catch {
+      /* thử đường dẫn tiếp theo */
+    }
+  }
+  const goc = path.join(TEMPLATE_DIR, MAU_DON[ma].file);
+  return { buf: fs.readFileSync(goc), duong_dan: goc, nguon: "goc" };
+}
+const khacGoc = (buf, ma) => {
+  try {
+    return !buf.equals(fs.readFileSync(path.join(TEMPLATE_DIR, MAU_DON[ma].file)));
+  } catch {
+    return false;
+  }
+};
+/** Mẫu đang dùng khác bản gốc (FE: Đơn đề nghị đã đổi -> xem / in đúng file Word thay vì bản HTML dựng sẵn) */
+async function mauDaSua() {
+  const cfg = await docCauHinhMau();
+  const kq = {};
+  for (const ma of Object.keys(MAU_DON)) kq[ma] = khacGoc((await timFileMau(ma, cfg)).buf, ma);
+  return kq;
+}
+function quetThuMuc(thuMuc) {
+  const tm = String(thuMuc || "").trim();
+  if (!tm) return [];
+  if (!path.isAbsolute(tm)) throw loiMau("Đường dẫn thư mục phải là đường dẫn đầy đủ, vd C:\\Users\\Admin\\Desktop\\Biểu mẫu");
+  let ds;
+  try {
+    ds = fs.readdirSync(tm, { withFileTypes: true });
+  } catch {
+    throw loiMau(`Máy chủ không mở được thư mục: ${tm}`);
+  }
+  return ds.filter((d) => d.isFile() && laDocx(d.name)).map((d) => d.name).sort((a, b) => a.localeCompare(b, "vi"));
+}
+/** Màn cài đặt: cấu hình + file đang dùng của từng mẫu */
+async function layCaiDatMau() {
+  const cfg = await docCauHinhMau();
+  let dsFile = [];
+  let loiThuMuc = null;
+  try {
+    dsFile = quetThuMuc(cfg.thu_muc);
+  } catch (e) {
+    loiThuMuc = e.message;
+  }
+  const mau = [];
+  for (const [ma, { file }] of Object.entries(MAU_DON)) {
+    const f = await timFileMau(ma, cfg);
+    mau.push({ ma, ten: TEN_MAU[ma] || ma, file_goc: file, chon: cfg.file?.[ma] || "", duong_dan: f.duong_dan, nguon: f.nguon, khac_goc: khacGoc(f.buf, ma) });
+  }
+  return { thu_muc: cfg.thu_muc, thu_muc_mac_dinh: BIEU_MAU_DIR, ds_file: dsFile, loi_thu_muc: loiThuMuc, mau };
+}
+async function luuCaiDatMau(body = {}) {
+  const thuMuc = String(body.thu_muc || "").trim();
+  if (thuMuc) quetThuMuc(thuMuc); // kiểm tra mở được
+  const file = {};
+  for (const [ma, v] of Object.entries(body.file || {})) {
+    const f = String(v || "").trim();
+    if (!MAU_DON[ma] || !f) continue;
+    if (!laDocx(f)) throw loiMau(`${TEN_MAU[ma] || ma}: chỉ chọn file Word .docx`);
+    const p = path.isAbsolute(f) ? f : path.join(thuMuc || BIEU_MAU_DIR, f);
+    if (!fs.existsSync(p)) throw loiMau(`${TEN_MAU[ma] || ma}: không tìm thấy file ${p}`);
+    file[ma] = f;
+  }
+  const pool = await connectSQL();
+  await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).input("v", mssql.NVarChar(mssql.MAX), JSON.stringify({ thu_muc: thuMuc, file }))
+    .query(`MERGE ${CFG_TABLE} AS t USING (SELECT @k AS khoa) AS s ON t.khoa = s.khoa
+      WHEN MATCHED THEN UPDATE SET gia_tri = @v, updated_at = GETDATE()
+      WHEN NOT MATCHED THEN INSERT (khoa, gia_tri) VALUES (@k, @v);`);
+  return layCaiDatMau();
+}
 
 // Bộ hồ sơ in cho học viên (theo thứ tự in): mỗi hạng A / A1 có mẫu riêng
 const MAU_DON = {
@@ -409,7 +557,7 @@ async function taoMauDon(mauReq, hs, cauHinh = {}, { ngay } = {}) {
     err.status = 400;
     throw err;
   }
-  const buf = fs.readFileSync(path.join(TEMPLATE_DIR, cfg.file));
+  const { buf } = await timFileMau(mau);
   const zip = await JSZip.loadAsync(buf);
   let xml = await zip.file("word/document.xml").async("string");
   for (const [prefix, segs, all] of buildSegments(mau, hs, cauHinh, ngay)) {
@@ -437,4 +585,6 @@ function mauTheoHang(hang) {
   return MAU_CHUNG.map((m) => resolveMau(m, hang));
 }
 
-module.exports = { MAU_DON, MAU_CHUNG, taoMauDon, mauTheoHang, docSoTien };
+chuanBiThuMucMau();
+
+module.exports = { MAU_DON, MAU_CHUNG, taoMauDon, mauTheoHang, docSoTien, mauDaSua, layCaiDatMau, luuCaiDatMau, quetThuMuc, BIEU_MAU_DIR };
