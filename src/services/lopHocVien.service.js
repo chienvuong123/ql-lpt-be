@@ -206,7 +206,8 @@ const fmtNgay = (v) => (v ? String(v).slice(0, 10).split("-").reverse().join("/"
 
 /**
  * Excel danh sách HV lớp, mỗi dòng gắn ảnh chân dung.
- * opts: { ids (chỉ xuất HV đã chọn), kem_anh (gắn ảnh vào Excel, mặc định có), thu_muc (kèm thư mục ảnh -> trả .zip) }
+ * opts: { ids (chỉ xuất HV đã chọn), kem_anh (gắn ảnh vào Excel, mặc định có), thu_muc (kèm thư mục ảnh -> trả .zip),
+ *   cot (tên các cột cần xuất; không gửi = đủ cột. "Ảnh" / "Tên file ảnh" theo kem_anh / thu_muc) }
  */
 async function xuatExcel(lopId, opts = {}) {
   const { lop, hoc_vien: tatCa } = await hocVienLop(lopId);
@@ -256,11 +257,22 @@ async function xuatExcel(lopId, opts = {}) {
   const wb = new ExcelJS.Workbook();
   wb.creator = "Quản lý đào tạo";
   const ws = wb.addWorksheet("Danh sách học viên", { views: [{ state: "frozen", ySplit: 4 }] });
-  const cot = [
-    ["STT", 6], ...(kemAnh ? [["Ảnh", 11]] : []), ["Mã hồ sơ", 19], ["Họ và tên", 26], ["Ngày sinh", 12], ["Giới tính", 9], ["CCCD", 15],
-    ["SĐT", 13], ["Địa chỉ", 36], ["Hạng", 7], ...(oto ? [["Giáo viên phụ trách", 22], ["Xe tập lái", 13], ["Xe BSTĐ", 13]] : []), ["Đầu mối", 20], ["Phải thu", 13], ["Đã thu", 13], ["Còn lại", 13],
-    ["Học phí", 12], ["Đào tạo", 15], ["Ngày vào lớp", 13], ...(thuMuc ? [["Tên file ảnh", 34]] : []),
+  const tenFile = (h, i) => `${String(i + 1).padStart(3, "0")}_${h.ma_ho_so || h.id}_${boDau(h.ho_ten).replace(/[^\w]+/g, "_")}.jpg`;
+  // [tên cột, độ rộng, giá trị(h, i)]
+  const tatCaCot = [
+    ["STT", 6, (h, i) => i + 1], ...(kemAnh ? [["Ảnh", 11, () => ""]] : []), ["Mã hồ sơ", 19, (h) => h.ma_ho_so], ["Họ và tên", 26, (h) => h.ho_ten],
+    ["Ngày sinh", 12, (h) => fmtNgay(h.ngay_sinh)], ["Giới tính", 9, (h) => h.gioi_tinh || ""], ["CCCD", 15, (h) => h.cccd || ""],
+    ["SĐT", 13, (h) => h.dien_thoai || ""], ["Địa chỉ", 36, (h) => h.dia_chi || ""], ["Hạng", 7, (h) => h.hang || ""],
+    ...(oto ? [["Giáo viên phụ trách", 22, (h) => pc.get(h.id)?.giao_vien || ""], ["Xe tập lái", 13, (h) => pc.get(h.id)?.xe || ""], ["Xe BSTĐ", 13, (h) => pc.get(h.id)?.xe_b1 || ""]] : []),
+    ["Đầu mối", 20, (h) => h.dau_moi || ""], ["Phải thu", 13, (h) => h.phai_thu ?? ""], ["Đã thu", 13, (h) => h.da_thu], ["Còn lại", 13, (h) => h.con_lai],
+    ["Học phí", 12, (h) => TT_THU[h.trang_thai_thu]], ["Đào tạo", 15, (h) => TT_DAO_TAO[h.trang_thai_dao_tao]], ["Ngày vào lớp", 13, (h) => fmtNgay(h.xep_lop_at)],
+    ...(thuMuc ? [["Tên file ảnh", 34, (h, i) => (anh.has(h.id) ? `anh_hoc_vien/${tenFile(h, i)}` : "(chưa có ảnh)")]] : []),
   ];
+  // chọn cột: "Ảnh" / "Tên file ảnh" luôn theo kem_anh / thu_muc
+  const chonCot = Array.isArray(opts.cot) && opts.cot.length ? new Set([...opts.cot.map(String), "Ảnh", "Tên file ảnh"]) : null;
+  const cot = chonCot ? tatCaCot.filter(([t]) => chonCot.has(t)) : tatCaCot;
+  if (!cot.some(([t]) => !["Ảnh", "Tên file ảnh"].includes(t))) throw httpError(400, "Chọn ít nhất 1 cột để xuất");
+  const cotAnh = cot.findIndex(([t]) => t === "Ảnh");
   ws.columns = cot.map(([, w]) => ({ width: w }));
   ws.mergeCells(1, 1, 1, cot.length);
   ws.getCell(1, 1).value = `DANH SÁCH HỌC VIÊN LỚP ${tenLop.toUpperCase()}`;
@@ -281,15 +293,10 @@ async function xuatExcel(lopId, opts = {}) {
   head.height = 24;
 
   const GIUA = new Set(["STT", "Ảnh", "Ngày sinh", "Giới tính", "Hạng", "Học phí", "Đào tạo", "Ngày vào lớp"]);
-  const tenFile = (h, i) => `${String(i + 1).padStart(3, "0")}_${h.ma_ho_so || h.id}_${boDau(h.ho_ten).replace(/[^\w]+/g, "_")}.jpg`;
   const vien = { style: "thin", color: { argb: "FFD7E5F8" } };
   ds.forEach((h, i) => {
     const row = ws.getRow(5 + i);
-    const gt = [
-      i + 1, ...(kemAnh ? [""] : []), h.ma_ho_so, h.ho_ten, fmtNgay(h.ngay_sinh), h.gioi_tinh || "", h.cccd || "", h.dien_thoai || "", h.dia_chi || "",
-      h.hang || "", ...(oto ? [pc.get(h.id)?.giao_vien || "", pc.get(h.id)?.xe || "", pc.get(h.id)?.xe_b1 || ""] : []), h.dau_moi || "", h.phai_thu ?? "", h.da_thu, h.con_lai, TT_THU[h.trang_thai_thu], TT_DAO_TAO[h.trang_thai_dao_tao],
-      fmtNgay(h.xep_lop_at), ...(thuMuc ? [anh.has(h.id) ? `anh_hoc_vien/${tenFile(h, i)}` : "(chưa có ảnh)"] : []),
-    ];
+    const gt = cot.map(([, , f]) => f(h, i));
     gt.forEach((v, j) => {
       const c = row.getCell(j + 1);
       c.value = v;
@@ -299,9 +306,9 @@ async function xuatExcel(lopId, opts = {}) {
     });
     row.height = kemAnh ? 72 : 20;
     const a = anh.get(h.id);
-    if (kemAnh && a?.nho) {
+    if (kemAnh && a?.nho && cotAnh >= 0) {
       const imgId = wb.addImage({ buffer: a.nho, extension: "jpeg" });
-      ws.addImage(imgId, { tl: { col: 1.12, row: 4 + i + 0.06 }, ext: { width: 60, height: 75 }, editAs: "oneCell" });
+      ws.addImage(imgId, { tl: { col: cotAnh + 0.12, row: 4 + i + 0.06 }, ext: { width: 60, height: 75 }, editAs: "oneCell" });
     }
   });
 
