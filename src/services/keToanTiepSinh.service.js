@@ -13,7 +13,7 @@ const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
-const { locLoaiTs, ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
+const { congTien, tenHs, vnd, locLoaiTs, ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const HINH_THUC = { tien_mat: "Tiền mặt", chuyen_khoan: "Chuyển khoản" };
 
@@ -590,8 +590,36 @@ async function danhSachDot(query = {}) {
   return r.recordset.map((d) => ({ ...d, tong_tien: Number(d.tong_tien) }));
 }
 
+/**
+ * Badge menu "Kế toán Mô-tô / Ô-tô": số việc kế toán cần xử lý
+ * = học viên trong các đợt gửi chờ kế toán duyệt (giống thẻ "Chờ thu phí") + chuyển hạng chờ duyệt
+ */
+async function demCanXuLy() {
+  await ensureTables();
+  const pool = await connectSQL();
+  const oto = locLoaiTs("oto", "h.hang");
+  const r = await pool.request().query(`
+    SELECT
+      ISNULL(SUM(CASE WHEN ${oto} THEN 0 ELSE ${CHO_DUYET_DOT} END), 0) AS moto,
+      ISNULL(SUM(CASE WHEN ${oto} THEN ${CHO_DUYET_DOT} ELSE 0 END), 0) AS oto
+    FROM ${NOP_KT_TABLE} d WITH (NOLOCK)
+    JOIN ${TABLE} h WITH (NOLOCK) ON (h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id);
+    SELECT
+      ISNULL(SUM(CASE WHEN ${oto} THEN 0 ELSE 1 END), 0) AS moto,
+      ISNULL(SUM(CASE WHEN ${oto} THEN 1 ELSE 0 END), 0) AS oto
+    FROM ${CHUYEN_HANG_TABLE} c WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = c.ho_so_id
+    WHERE c.trang_thai = 'cho_duyet'`);
+  const [a = {}, b = {}] = r.recordsets.map((x) => x[0]);
+  return { moto: (a.moto || 0) + (b.moto || 0), oto: (a.oto || 0) + (b.oto || 0) };
+}
+
 const DOT_COLUMNS = `${NOP_KT_COLUMNS}, dia_chi, nop_kt_dot,
-  nop_kt_so_tien, CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet, kt_bo_hoc_nguoi, kt_bo_hoc_ghi_chu`;
+  nop_kt_so_tien, CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet, kt_bo_hoc_nguoi, kt_bo_hoc_ghi_chu,
+  bo_hoc_chuyen_den,
+  (SELECT TOP 1 CONCAT(x.ho_ten, ' (', x.ma_ho_so, ')') FROM ${TABLE} x WITH (NOLOCK) WHERE x.id = h.bo_hoc_chuyen_den) AS bo_hoc_chuyen_den_ten`;
+
+/** Bỏ học giữ lại để chuyển: số học phí chuyển sang HV nhận = số kế toán đã thu, chưa thu thì = số phải thu trước khi bỏ học */
+const tienChuyenBoHoc = (daThu, soTienCu) => (Number(daThu) > 0 ? Number(daThu) : Number(soTienCu) || 0);
 
 /** Dòng của đợt: chưa duyệt -> số tiền theo dữ liệu hiện tại; đã duyệt -> số đã chốt */
 function rowDot(hs, cfg, phieu, dotId) {
@@ -616,6 +644,10 @@ function rowDot(hs, cfg, phieu, dotId) {
     xong: xongTrongDot(hs, dotId),
     kt_bo_hoc_nguoi: hs.kt_bo_hoc_nguoi,
     kt_bo_hoc_ghi_chu: hs.kt_bo_hoc_ghi_chu,
+    // bỏ học giữ lại để chuyển cho HV khác -> kế toán duyệt & xác nhận chuyển học phí
+    chuyen_den_id: hs.bo_hoc_chuyen_den || null,
+    chuyen_den_ten: hs.bo_hoc_chuyen_den_ten || null,
+    chuyen_so_tien: hs.bo_hoc_chuyen_den ? tienChuyenBoHoc(cuaHs.reduce((t, p) => t + (p.so_tien || 0), 0), base.bo_hoc_so_tien_cu) : 0,
     kt_duyet_at: hs.kt_duyet_at,
     kt_nguoi_duyet: hs.kt_nguoi_duyet,
     bo_hoc: hs.trang_thai === "bo_hoc",
@@ -783,6 +815,25 @@ async function duyetBoHoc(id, body = {}, nguoi) {
       await log(hid, "kt_duyet_bo_hoc",
         `Kế toán duyệt bỏ học (đợt ${dot.ma_dot}) — học phí về 0 (trước đó ${Number(cu).toLocaleString("vi-VN")} đ)${ghiChu ? `. Ghi chú: ${ghiChu}` : ""}`,
         nguoi);
+      // Giữ lại để chuyển cho HV khác: kế toán xác nhận -> chuyển học phí sang HV nhận (trừ vào số phải thu của HV đó)
+      if (hs.bo_hoc_chuyen_den) {
+        const kt = await new mssql.Request(tx).input("id", mssql.Int, hid).input("den", mssql.Int, hs.bo_hoc_chuyen_den).query(`
+          SELECT (SELECT ISNULL(SUM(so_tien), 0) FROM ${PHIEU_TABLE} WHERE ho_so_id = @id) AS da_thu,
+                 (SELECT COUNT(*) FROM ${LOG_TABLE} WHERE ho_so_id = @id AND hanh_dong = 'chuyen_hoc_phi_di') AS da_chuyen,
+                 (SELECT TOP 1 trang_thai FROM ${TABLE} WHERE id = @den) AS tt_den,
+                 (SELECT TOP 1 CONCAT(ho_ten, ' (', ma_ho_so, ')') FROM ${TABLE} WHERE id = @den) AS ten_den`);
+        const k = kt.recordset[0] || {};
+        if (k.tt_den === undefined || k.tt_den === null) throw httpError(400, `${tenHs(hs)}: không tìm thấy học viên nhận học phí`);
+        if (k.tt_den === "bo_hoc") throw httpError(400, `${tenHs(hs)}: học viên nhận ${k.ten_den} đã bỏ học — không chuyển được`);
+        const st = tienChuyenBoHoc(k.da_thu, cu);
+        if (!k.da_chuyen && st > 0) {
+          await congTien(tx, hs.bo_hoc_chuyen_den, st);
+          await log(hid, "chuyen_hoc_phi_di", `Bỏ học — kế toán xác nhận chuyển học phí ${vnd(st)} sang ${k.ten_den}`, nguoi,
+            { soTien: -st, doiTac: hs.bo_hoc_chuyen_den });
+          await log(hs.bo_hoc_chuyen_den, "chuyen_hoc_phi_den", `Nhận học phí ${vnd(st)} từ ${tenHs(hs)} (bỏ học, kế toán xác nhận)`, nguoi,
+            { soTien: st, doiTac: hid });
+        }
+      }
     }
   });
   return chiTietDot(dot.id);
@@ -892,4 +943,4 @@ async function duyetChuyenHang(id, body = {}, nguoi) {
   return doc();
 }
 
-module.exports = { danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, duyetBoHoc, danhSachChuyenHang, duyetChuyenHang, HINH_THUC };
+module.exports = { demCanXuLy, danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, duyetBoHoc, danhSachChuyenHang, duyetChuyenHang, HINH_THUC };

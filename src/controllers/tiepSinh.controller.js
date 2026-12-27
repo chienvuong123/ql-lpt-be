@@ -61,6 +61,7 @@ module.exports = {
     }
   },
   ktThongKe: wrap((req) => keToan.thongKe(req.query), "Lấy thống kê kế toán thành công"),
+  ktDemCanXuLy: wrap(() => keToan.demCanXuLy(), "Lấy số việc kế toán cần xử lý thành công"),
   ktSoPhieu: wrap(() => keToan.xemSoPhieu(), "Lấy số phiếu thu thành công"),
   ktChiTiet: wrap((req) => keToan.chiTiet(req.params.id), "Lấy thông tin học viên thành công"),
   ktDot: wrap((req) => keToan.danhSachDot(req.query), "Lấy danh sách đợt gửi thành công"),
@@ -169,6 +170,7 @@ module.exports = {
   tdXacThuc: wrap((req) => tienDo.xacThuc(req.params.id, nguoiThaoTac(req), !!req.body?.huy), "Đã cập nhật xác thực"),
   ocrCccd: wrap((req) => ocr.docAnhCccd(req.files || []), "Đã đọc ảnh CCCD"),
   thongKe: wrap((req) => service.thongKe(req.query), "Lấy thống kê thành công"),
+  demCanXuLy: wrap(() => service.demCanXuLy(), "Lấy số hồ sơ cần xử lý thành công"),
   detail: wrap((req) => service.getDetail(req.params.id), "Lấy hồ sơ thành công"),
   create: wrap((req) => service.create(req.body, nguoiThaoTac(req)), "Tiếp nhận hồ sơ thành công"),
   update: wrap((req) => service.update(req.params.id, req.body, nguoiThaoTac(req)), "Cập nhật hồ sơ thành công"),

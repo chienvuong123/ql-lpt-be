@@ -13,6 +13,7 @@ const uploadAnhCccd = multer({
 }).array("files", 2);
 
 router.get("/thong-ke", c.thongKe);
+router.get("/dem-can-xu-ly", c.demCanXuLy);
 router.get("/cau-hinh", c.getCauHinh);
 router.get("/dau-moi", c.dauMoi);
 router.get("/da-xoa", c.daXoa);
@@ -20,6 +21,7 @@ router.get("/nop-ke-toan", c.nopKeToanList);
 router.post("/nop-ke-toan", c.nopKeToan);
 // Phòng kế toán
 router.get("/ke-toan/thong-ke", c.ktThongKe);
+router.get("/ke-toan/dem-can-xu-ly", c.ktDemCanXuLy);
 router.get("/ke-toan/ho-so", c.ktList);
 router.get("/ke-toan/so-phieu", c.ktSoPhieu);
 router.get("/ke-toan/ho-so/:id", c.ktChiTiet);

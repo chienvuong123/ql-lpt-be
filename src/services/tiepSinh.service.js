@@ -295,6 +295,8 @@ function ensureTables() {
       -- Ẩn khỏi "Hàng đợi tiếp nhận" (HV làm thủ tục trước, đến sau)
       IF COL_LENGTH('${TS_TABLE}', 'an_hang_doi') IS NULL ALTER TABLE ${TS_TABLE} ADD an_hang_doi BIT NOT NULL DEFAULT 0;
       IF COL_LENGTH('${TS_TABLE}', 'bo_hoc_dot') IS NULL ALTER TABLE ${TS_TABLE} ADD bo_hoc_dot INT NULL;
+      -- Bỏ học "giữ lại để chuyển cho HV khác": HV nhận học phí (kế toán duyệt bỏ học -> chuyển học phí sang HV này)
+      IF COL_LENGTH('${TS_TABLE}', 'bo_hoc_chuyen_den') IS NULL ALTER TABLE ${TS_TABLE} ADD bo_hoc_chuyen_den INT NULL;
       IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_at') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_at DATETIME NULL;
       IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_nguoi') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_nguoi NVARCHAR(255) NULL;
       IF COL_LENGTH('${TS_TABLE}', 'kt_bo_hoc_ghi_chu') IS NULL ALTER TABLE ${TS_TABLE} ADD kt_bo_hoc_ghi_chu NVARCHAR(500) NULL;
@@ -544,7 +546,7 @@ async function taoBangGia(pool) {
 async function doiMaHoSoCu(pool) {
   const cu = await pool.request().query(`
     SELECT id, ma_ho_so, CONVERT(varchar(19), COALESCE(thoi_gian_khai, created_at), 120) AS tg
-    FROM ${TS_TABLE} WHERE ma_ho_so IS NULL OR ma_ho_so NOT LIKE 'TS-%' ORDER BY COALESCE(thoi_gian_khai, created_at), id`);
+    FROM ${TS_TABLE} WHERE ma_ho_so IS NULL OR (ma_ho_so NOT LIKE 'TS-%' AND ma_ho_so NOT LIKE 'TSO-%') ORDER BY COALESCE(thoi_gian_khai, created_at), id`);
   if (!cu.recordset.length) return;
   const daCo = new Set((await pool.request().query(`SELECT ma_ho_so FROM ${TS_TABLE} WHERE ma_ho_so LIKE 'TS-%'`)).recordset.map((x) => x.ma_ho_so));
   for (const hs of cu.recordset) {
@@ -749,7 +751,7 @@ const selectCols = (bang = TABLE) => `
   CONVERT(varchar(19), created_at, 120) AS created_at,
   CONVERT(varchar(19), updated_at, 120) AS updated_at,
   CONVERT(varchar(19), nop_kt_at, 120) AS nop_kt_at,
-  CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet,
+  CONVERT(varchar(19), kt_duyet_at, 120) AS kt_duyet_at, kt_nguoi_duyet, nop_kt_so_tien, bo_hoc_chuyen_den,
   CONVERT(varchar(19), khai_giang_at, 120) AS khai_giang_at,
   chiet_khau, chiet_khau_phong, chiet_khau_nguoi, CONVERT(varchar(19), chiet_khau_at, 120) AS chiet_khau_at,
   -- hồ sơ khác cùng số CCCD (cảnh báo trùng)
@@ -767,6 +769,30 @@ async function addLog(pool, hoSoId, hanhDong, noiDung, nguoi) {
     .catch((err) => console.error("[tiepSinh] log:", err.message));
 }
 
+/**
+ * Cột "KT" / "Khoá" của danh sách tiếp sinh:
+ *  - kt_xong: kế toán đã thu đủ học phí (đã duyệt thu / có phiếu thu, không còn nợ)
+ *  - vao_khoa: đã được xếp vào khoá (lớp) bên Đào tạo
+ */
+async function ganKtKhoa(pool, rows) {
+  const ds = (rows || []).filter(Boolean);
+  if (!ds.length) return rows;
+  const ids = ds.map((x) => Number(x.id)).filter(Number.isInteger);
+  const r = await pool.request().query(`
+    IF OBJECT_ID('phieu_thu_tiep_sinh') IS NOT NULL
+      SELECT ho_so_id, SUM(so_tien) AS da_thu FROM phieu_thu_tiep_sinh WITH (NOLOCK) WHERE ho_so_id IN (${ids.join(",")}) GROUP BY ho_so_id
+    ELSE SELECT CAST(NULL AS INT) AS ho_so_id, CAST(0 AS INT) AS da_thu WHERE 1 = 0`).catch(() => ({ recordset: [] }));
+  const daThu = new Map(r.recordset.map((x) => [x.ho_so_id, Number(x.da_thu) || 0]));
+  for (const x of ds) {
+    const thu = daThu.get(x.id) || 0;
+    const phaiThu = x.nop_kt_so_tien === null || x.nop_kt_so_tien === undefined ? null : Number(x.nop_kt_so_tien);
+    x.kt_da_thu = thu;
+    x.kt_xong = x.trang_thai !== TRANG_THAI.BO_HOC && (thu > 0 || !!x.kt_duyet_at) && (phaiThu === null || thu >= phaiThu);
+    x.vao_khoa = !!x.lop_id || !!x.khai_giang_at;
+  }
+  return rows;
+}
+
 /** Thời điểm kế toán thu: lúc duyệt thu theo đợt, hoặc phiếu thu gần nhất (kế toán tự thu) */
 async function layThoiGianThu(pool, hs) {
   if (hs.kt_duyet_at) return hs.kt_duyet_at;
@@ -780,7 +806,7 @@ async function layThoiGianThu(pool, hs) {
 // Kế toán đã thu -> khoá các trường ảnh hưởng học phí / đối soát
 const KHOA_KHI_THU = {
   cccd: "CCCD", loai_hinh: "Hạng đăng ký", kham_suc_khoe: "Khám sức khoẻ", ngay_kham: "Ngày khám",
-  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Đầu mối tuyển sinh", ma_tinh_tien: "Mã tính tiền",
+  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Loại hình đầu mối", ma_tinh_tien: "Mã tính tiền",
 };
 function chanSuaKhiDaThu(current, data) {
   if (!current?.kt_thu_at) return;
@@ -809,6 +835,7 @@ async function getById(id, { withAnh = false } = {}) {
   const row = r.recordset[0] || null;
   if (row && withAnh) row.anh_chan_dung = await docAnh(row.anh_chan_dung);
   if (row) row.kt_thu_at = await layThoiGianThu(pool, row);
+  if (row) await ganKtKhoa(pool, [row]);
   return withThieuTruong(row);
 }
 
@@ -933,10 +960,26 @@ async function list(query = {}) {
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
   `);
   const total = r.recordsets[0][0]?.total || 0;
+  await ganKtKhoa(pool, r.recordsets[1]);
   return {
     data: r.recordsets[1].map(withThieuTruong),
     pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
   };
+}
+
+/** Số hồ sơ cần xử lý (chờ duyệt + cần bổ sung) theo luồng -> badge menu "Tiếp nhận Mô-tô / Ô-tô" */
+async function demCanXuLy() {
+  await ensureTables();
+  const pool = await connectSQL();
+  const oto = locLoaiTs("oto");
+  const r = await pool.request().query(`
+    SELECT
+      SUM(CASE WHEN ${oto} THEN 0 ELSE 1 END) AS moto,
+      SUM(CASE WHEN ${oto} THEN 1 ELSE 0 END) AS oto
+    FROM ${TS_TABLE} WITH (NOLOCK)
+    WHERE trang_thai IN ('cho_duyet', 'can_bo_sung') OR can_bo_sung_sau = 1`);
+  const x = r.recordset[0] || {};
+  return { moto: x.moto || 0, oto: x.oto || 0 };
 }
 
 async function thongKe(query = {}) {
@@ -1060,7 +1103,8 @@ async function thongKe(query = {}) {
 
 // ─── Ghi dữ liệu ─────────────────────────────────────
 async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = null, nguoi = null, bang = TS_TABLE }) {
-  const tienTo = bang === DT_TABLE ? "DT-" : "TS-"; // mã hồ sơ: TS-... (Tiếp sinh) / DT-... (Đào tạo)
+  // mã hồ sơ: TS-... (Tiếp sinh mô tô) / TSO-... (Tiếp sinh ô tô) / DT-... (Đào tạo)
+  const tienTo = bang === DT_TABLE ? "DT-" : laHangOTo(data.hang || normalizeHang(data.loai_hinh)) ? "TSO-" : "TS-";
   if (!data.dau_moi) data = { ...data, dau_moi: DAU_MOI_MAC_DINH };
   const req = pool.request();
   const cols = [];
@@ -1094,7 +1138,7 @@ async function insertHoSo(pool, data, { nguon, nguonRef = null, thoiGianKhai = n
       SELECT COALESCE(MAX(so_thu_tu), 0) + 1 FROM ${bang} WITH (UPDLOCK, HOLDLOCK)
       WHERE thoi_gian_khai >= @ngay AND thoi_gian_khai < DATEADD(day, 1, @ngay) AND id <> @id
     );
-    -- Mã hồ sơ: TS- + yyMMddHHmmss theo thời gian khai; trùng giây -> giây kế tiếp còn trống
+    -- Mã hồ sơ: TS- / TSO- (ô tô) + yyMMddHHmmss theo thời gian khai; trùng giây -> giây kế tiếp còn trống
     DECLARE @t DATETIME = (SELECT thoi_gian_khai FROM ${bang} WHERE id = @id);
     DECLARE @ma VARCHAR(30) = CONCAT('${tienTo}', FORMAT(@t, 'yyMMddHHmmss'));
     WHILE EXISTS (SELECT 1 FROM ${TS_TABLE} WITH (UPDLOCK, HOLDLOCK) WHERE ma_ho_so = @ma AND id <> @id)
@@ -1805,9 +1849,13 @@ async function boHoc(id, body = {}, nguoi = null) {
   const khoa = await timKhoaDaVao(pool, a.cccd);
   const daVaoKhoa = !!khoa || !!body.da_vao_khoa;
   let xuLy;
+  let den = null; // HV nhận học phí (giữ lại để chuyển) -> kế toán duyệt & xác nhận chuyển
   if (daVaoKhoa) xuLy = `Đã vào khoá${khoa ? ` ${khoa}` : ""}: không hoàn học phí, chỉ trả lại giấy khám sức khoẻ`;
   else if (body.xu_ly_tien === "hoan") xuLy = "Chưa vào khoá: hoàn lại tiền cho học viên";
-  else xuLy = "Chưa vào khoá: giữ tiền để chuyển cho học viên khác";
+  else {
+    den = await nguoiNhanHopLe(a.id, body.den_id);
+    xuLy = `Chưa vào khoá: giữ tiền để chuyển cho ${tenHs(den)} — chờ kế toán duyệt chuyển học phí`;
+  }
 
   await trongGiaoDich(async (tx, log) => {
     await new mssql.Request(tx)
@@ -1815,9 +1863,10 @@ async function boHoc(id, body = {}, nguoi = null) {
       .input("ld", mssql.NVarChar(500), lyDo.slice(0, 500))
       .input("vk", mssql.Bit, daVaoKhoa ? 1 : 0)
       .input("cu", mssql.Int, rowNopKt(a, await getCauHinh()).so_tien)
+      .input("den", mssql.Int, den ? den.id : null)
       .query(`UPDATE ${TABLE}
               SET trang_thai = '${TRANG_THAI.BO_HOC}', bo_hoc_at = GETDATE(), ly_do_bo_hoc = @ld,
-                  bo_hoc_so_tien_cu = COALESCE(bo_hoc_so_tien_cu, @cu),
+                  bo_hoc_so_tien_cu = COALESCE(bo_hoc_so_tien_cu, @cu), bo_hoc_chuyen_den = @den,
                   da_vao_khoa = @vk, updated_at = GETDATE()
               WHERE id = @id`);
     await log(a.id, "bo_hoc", `Bỏ học: ${lyDo}. ${xuLy}`, nguoi);
@@ -2796,6 +2845,7 @@ module.exports = {
   xoaHocVienCtv,
   list,
   thongKe,
+  demCanXuLy,
   getDetail,
   create,
   update,
@@ -2829,5 +2879,5 @@ module.exports = {
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { locLoaiTs, parseSheetRows, docSheet, nguonSheet, ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
+  _internal: { locLoaiTs, congTien, tenHs, vnd, parseSheetRows, docSheet, nguonSheet, ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
 };
