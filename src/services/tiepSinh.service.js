@@ -36,6 +36,8 @@ const LOAI_GIA = { moto: "mô tô", oto: "ô tô" };
 // Các khoản thu của 1 hạng: Học phí + Phí SK + Phí SH + Phí GPLX + Phí khác = Phải thu (bật / tắt từng khoản theo biểu giá)
 // Phí SK chỉ thu khi học viên khám theo lịch trung tâm.
 const KHOAN_THU = ["hoc_phi", "phi_sk", "phi_sh", "phi_gplx", "phi_khac"];
+// Ô tô: khoản tiếp sinh thu tại quầy (TSHS = phi_khac, TSSK = phi_sk); học phí do kế toán thu
+const KHOAN_TS_OTO = ["phi_sk", "phi_khac"];
 const TEN_KHOAN = { hoc_phi: "Học phí", phi_sk: "Phí SK", phi_sh: "Phí SH", phi_gplx: "Phí GPLX", phi_khac: "Phí khác" };
 const HANG_THEO_LOAI = { moto: ["gia_a1", "gia_a_con_tay", "gia_a_tay_ga"], oto: ["gia_b1", "gia_b2", "gia_c1"] };
 const TEN_HANG_GIA = { gia_a1: "A1", gia_a_con_tay: "A côn tay", gia_a_tay_ga: "A tay ga", gia_b1: "B1", gia_b2: "B2", gia_c1: "C1" };
@@ -1550,11 +1552,8 @@ function tinhPhaiThu(hs, cfg) {
   const phiGplx = bat("phi_gplx") && !coGplxOto ? k.phi_gplx || 0 : 0;
   const phiKhac = bat("phi_khac") ? k.phi_khac || 0 : 0;
   const phiThem = phiSh + phiGplx + phiKhac;
-  // Ô tô (bảng giá theo mã): TSHS + TSSK do tiếp sinh thu tại quầy, không cộng sang kế toán;
-  // kế toán chỉ thu học phí theo mã (hạng + TT / LK / CBNV hoặc mã riêng)
-  if (g?.chi_tiet?.kieu === KIEU_DAU_MOI) {
-    return { tong: hocPhi, hocPhi, phiKham: 0, phiSh: 0, phiGplx: 0, phiKhac: 0, khoanBat: ["hoc_phi"], phiKhamTs: phiKham, phiHsTs: phiKhac };
-  }
+  // Ô tô (bảng giá theo mã): tổng = học phí + TSHS (phi_khac) + TSSK (phi_sk), tách theo khoản:
+  // đợt Tiếp sinh gửi lên chỉ có TSHS / TSSK (tiền tiếp sinh thu), màn kế toán chỉ thu học phí (KHOAN_TS_OTO)
   const chiTiet = { phiSh, phiGplx, phiKhac, khoanBat: k.bat };
   const nhapTay = soTien(hs.tong_thu);
   if (nhapTay !== null) {
@@ -1880,7 +1879,7 @@ const NOP_KT_COLUMNS = `id, ma_ho_so, ho_ten, CONVERT(varchar(19), thoi_gian_kha
   can_bo_sung_sau, ly_do_bo_sung, trang_thai, nguoi_duyet, cccd, dien_thoai, dau_moi,
   ly_do_bo_hoc, bo_hoc_dot, bo_hoc_so_tien_cu, CONVERT(varchar(19), kt_bo_hoc_at, 120) AS kt_bo_hoc_at,
   CAST(CASE WHEN nop_kt_at IS NULL THEN 0 ELSE 1 END AS BIT) AS da_gui_kt,
-  CONVERT(varchar(10), ngay_sinh, 23) AS ngay_sinh,
+  CONVERT(varchar(10), ngay_sinh, 23) AS ngay_sinh, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
   CONVERT(varchar(19), duyet_at, 120) AS duyet_at`;
 
 function rowNopKt(hs, cfg) {
@@ -1919,11 +1918,17 @@ function rowNopKt(hs, cfg) {
     loai_hinh: hs.loai_hinh,
     kham_suc_khoe: hs.kham_suc_khoe,
     gplx_hang: hs.gplx_hang,
+    gplx_so: hs.gplx_so,
+    gplx_ngay_cap: hs.gplx_ngay_cap,
+    ngay_kham: hs.ngay_kham,
     ngay_dong_tien: hs.duyet_at,
     nguoi_duyet: hs.nguoi_duyet,
     so_tien: soTienThu,
     // chi tiết để kế toán đối chiếu
     gia_goc: giaGoc,
+    // ô tô theo mã: tiền tiếp sinh thu (TSHS + TSSK) — hiện ở đợt gửi lên kế toán / nộp KT
+    la_oto_ma: gGoc?.chi_tiet?.kieu === KIEU_DAU_MOI,
+    so_tien_ts: gGoc?.chi_tiet?.kieu === KIEU_DAU_MOI && khoanTien ? KHOAN_TS_OTO.reduce((t, k) => t + (khoanTien[k] || 0), 0) : null,
     // ô tô: học phí theo mã tính tiền (hạng + TT / LK / CBNV hoặc mã riêng) -> kế toán thu
     ma_tinh_tien: gGoc?.chi_tiet?.kieu === KIEU_DAU_MOI && GIA_KEY[hs.loai_hinh] ? maHieuLucOto(gGoc.chi_tiet, GIA_KEY[hs.loai_hinh], hs) : null,
     giam_tru: giaGoc !== null && t.hocPhi !== null && soTien(hs.tong_thu) === null ? giaGoc - t.hocPhi : 0,
@@ -2879,5 +2884,5 @@ module.exports = {
   importExcel,
   _test: { parseSheetRows, toIsoDate, toSqlDateTime },
   // dùng chung cho màn kế toán (thu phí hồ sơ tiếp sinh)
-  _internal: { locLoaiTs, congTien, tenHs, vnd, parseSheetRows, docSheet, nguonSheet, ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
+  _internal: { KHOAN_TS_OTO, locLoaiTs, congTien, tenHs, vnd, parseSheetRows, docSheet, nguonSheet, ensureTables, TABLE, TS_TABLE, DT_TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, tinhPhaiThu, rowNopKt, getCauHinh, getById, toIsoDate, KHOAN_THU, TEN_KHOAN },
 };

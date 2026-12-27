@@ -13,7 +13,7 @@ const { docAnh } = require("../helpers/anhTiepSinh.helper");
 const connectSQL = require("../configs/sql");
 const tiepSinh = require("./tiepSinh.service");
 
-const { congTien, tenHs, vnd, locLoaiTs, ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
+const { KHOAN_TS_OTO, congTien, tenHs, vnd, locLoaiTs, ensureTables: ensureTiepSinh, TABLE, LOG_TABLE, NOP_KT_TABLE, CHUYEN_HANG_TABLE, NOP_KT_COLUMNS, httpError, trongGiaoDich, rowNopKt, getCauHinh, KHOAN_THU, TEN_KHOAN } = tiepSinh._internal;
 const PHIEU_TABLE = "phieu_thu_tiep_sinh";
 const HINH_THUC = { tien_mat: "Tiền mặt", chuyen_khoan: "Chuyển khoản" };
 
@@ -157,7 +157,7 @@ const trangThaiThu = (r) =>
     : r.nop_kt_at ? "cho_thu" : "chua_trinh";
 
 const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.dien_thoai, h.dia_chi, h.gioi_tinh,
-  CONVERT(varchar(10), h.ngay_sinh, 23) AS ngay_sinh, h.kham_suc_khoe, h.dau_moi, h.gplx_hang,
+  CONVERT(varchar(10), h.ngay_sinh, 23) AS ngay_sinh, h.kham_suc_khoe, h.dau_moi, h.gplx_hang, h.gplx_so, CONVERT(varchar(10), h.gplx_ngay_cap, 23) AS gplx_ngay_cap, CONVERT(varchar(10), h.ngay_kham, 23) AS ngay_kham,
   h.nop_kt_so_tien AS phai_thu, t.da_thu, h.trang_thai, CONVERT(varchar(19), h.kt_duyet_at, 120) AS kt_duyet_at,
   CONVERT(varchar(19), h.thoi_gian_khai, 120) AS thoi_gian_khai,
   CONVERT(varchar(19), h.duyet_at, 120) AS duyet_at,
@@ -172,6 +172,41 @@ const ROW_COLUMNS = `h.id, h.ma_ho_so, h.ho_ten, h.cccd, h.hang, h.loai_hinh, h.
   (SELECT TOP 1 x.ma_ho_so FROM ${TABLE} x WITH (NOLOCK) WHERE x.cccd = h.cccd AND x.id <> h.id AND h.cccd <> '' ORDER BY x.id DESC) AS trung_cccd_ma`;
 
 const withTrangThai = (r) => ({ ...r, trang_thai_thu: trangThaiThu(r), con_lai: r.phai_thu === null ? null : Math.max(0, r.phai_thu - r.da_thu) });
+
+/**
+ * Ô tô (bảng giá theo mã): màn ngoài kế toán chỉ tính HỌC PHÍ (giá của kế toán) — TSHS / TSSK là tiền tiếp sinh thu,
+ * hiện ở đợt gửi lên. Ghi đè phai_thu / da_thu / con_lai / trang_thai_thu của dòng ô tô theo khoản học phí.
+ */
+async function chiHocPhiOto(pool, rows) {
+  const oto = rows.filter((x) => x && ["B", "B1", "B2", "C", "C1"].includes(String(x.hang || "").toUpperCase()));
+  if (!oto.length) return rows;
+  const ids = oto.map((x) => Number(x.id));
+  const [ns, ph, cfg] = await Promise.all([
+    pool.request().query(`SELECT ${NOP_KT_COLUMNS} FROM ${TABLE} WITH (NOLOCK) WHERE id IN (${ids.join(",")})`),
+    pool.request().query(`SELECT id, ho_so_id, so_tien, chi_tiet FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE ho_so_id IN (${ids.join(",")})`),
+    getCauHinh(),
+  ]);
+  const byId = new Map(ns.recordset.map((h) => [h.id, h]));
+  for (const x of oto) {
+    const hs = byId.get(x.id);
+    if (!hs) continue;
+    const base = rowNopKt(hs, cfg);
+    if (!base.la_oto_ma || x.phai_thu === null || x.phai_thu === undefined) continue;
+    const kt = khopTong(base.khoan_tien, x.phai_thu);
+    const cn = congNoKhoan(kt, ph.recordset.filter((p) => p.ho_so_id === x.id));
+    if (!kt || !cn) continue;
+    x.ts_phai_thu = KHOAN_TS_OTO.reduce((t, k) => t + (kt[k] || 0), 0);
+    x.ts_da_thu = KHOAN_TS_OTO.reduce((t, k) => t + (cn.da_thu_khoan[k] || 0), 0);
+    x.phai_thu = kt.hoc_phi || 0;
+    x.da_thu = cn.da_thu_khoan.hoc_phi || 0;
+    x.con_lai = cn.con_no_khoan.hoc_phi || 0;
+    x.ma_tinh_tien = base.ma_tinh_tien;
+    if (x.trang_thai !== "bo_hoc") {
+      x.trang_thai_thu = x.da_thu > 0 ? (x.con_lai > 0 ? "thu_thieu" : "da_thu") : x.nop_kt_at ? "cho_thu" : "chua_trinh";
+    }
+  }
+  return rows;
+}
 
 /** Hồ sơ chưa trình KT: chưa chốt số phải thu -> tính tạm theo dữ liệu tiếp sinh hiện tại */
 async function boSungPhaiThu(pool, rows) {
@@ -259,7 +294,7 @@ async function danhSach(query = {}) {
   const dem = r.recordsets[0][0] || {};
   const total = r.recordsets[1][0]?.total || 0;
   return {
-    data: (await boSungPhaiThu(pool, r.recordsets[2])).map(withTrangThai),
+    data: await chiHocPhiOto(pool, (await boSungPhaiThu(pool, r.recordsets[2])).map(withTrangThai)),
     dem: { danh_sach: dem.danh_sach || 0, cong_no: dem.cong_no || 0, da_thu: dem.da_thu || 0 },
     pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
   };
@@ -410,6 +445,14 @@ async function layHoSoKt(id, req) {
   return withTrangThai(hs);
 }
 
+/** Công nợ theo khoản cho khung chi tiết — ô tô: màn kế toán chỉ tính học phí (TSHS / TSSK thuộc đợt Tiếp sinh) */
+function congNoKhoanHien(dong, khoanTien, phieu) {
+  const cn = congNoKhoan(khoanTien, phieu);
+  if (!cn || dong.ts_phai_thu === undefined) return cn;
+  const chiHp = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, k === "hoc_phi" ? v : 0]));
+  return { ...cn, da_thu_khoan: chiHp(cn.da_thu_khoan), con_no_khoan: chiHp(cn.con_no_khoan) };
+}
+
 async function chiTiet(id) {
   await ensureTables();
   const pool = await connectSQL();
@@ -435,10 +478,11 @@ async function chiTiet(id) {
     getCauHinh(),
   ]);
   const khoanTien = ns.recordset[0] ? khopTong(rowNopKt(ns.recordset[0], cfg).khoan_tien, hsDu.phai_thu) : null;
+  const [dong] = await chiHocPhiOto(pool, [withTrangThai(hsDu)]);
   return {
-    ...withTrangThai(hsDu),
+    ...dong,
     khoan_tien: khoanTien,
-    ...congNoKhoan(khoanTien, phieu),
+    ...congNoKhoanHien(dong, khoanTien, phieu),
     anh_chan_dung: await docAnh(a.anh_chan_dung),
     trang_thai: a.trang_thai,
     bo_hoc_at: a.bo_hoc_at,
@@ -488,8 +532,15 @@ async function thuPhi(id, body = {}, nguoi) {
     // Kế toán thu tiền = đã duyệt -> khoá dữ liệu hồ sơ bên tiếp sinh
     await new mssql.Request(tx).input("id", mssql.Int, hs.id).input("ng", mssql.NVarChar(255), nguoi || null)
       .query(`UPDATE ${TABLE} SET kt_duyet_at = ISNULL(kt_duyet_at, GETDATE()), kt_nguoi_duyet = ISNULL(kt_nguoi_duyet, @ng) WHERE id = @id`);
-    if (hs.phai_thu !== null && hs.con_lai <= 0) throw httpError(400, "Học viên đã đóng đủ học phí");
-    if (hs.phai_thu !== null && soTien > hs.con_lai) {
+    // Ô tô: kế toán chỉ thu học phí (TSHS / TSSK là tiền tiếp sinh thu, duyệt ở đợt gửi lên)
+    const [hsHp] = await chiHocPhiOto(await connectSQL(), [{ ...hs }]);
+    const otoHp = hsHp && hsHp.ts_phai_thu !== undefined;
+    if (otoHp) {
+      if (hsHp.con_lai <= 0) throw httpError(400, "Học viên đã đóng đủ học phí");
+      if (soTien > hsHp.con_lai) throw httpError(400, `Số tiền thu vượt số học phí còn phải thu (${hsHp.con_lai.toLocaleString("vi-VN")} đ)`);
+    }
+    if (!otoHp && hs.phai_thu !== null && hs.con_lai <= 0) throw httpError(400, "Học viên đã đóng đủ học phí");
+    if (!otoHp && hs.phai_thu !== null && soTien > hs.con_lai) {
       throw httpError(400, `Số tiền thu vượt số còn phải thu (${hs.con_lai.toLocaleString("vi-VN")} đ)`);
     }
     // Chưa có giá lúc nộp -> lần thu đầu chốt số phải thu
@@ -504,8 +555,8 @@ async function thuPhi(id, body = {}, nguoi) {
     const cfg = await getCauHinh();
     const khoanTien = ns.recordset[0] ? khopTong(rowNopKt(ns.recordset[0], cfg).khoan_tien, hs.phai_thu ?? soTien) : null;
     const no = congNoKhoan(khoanTien, cu.recordset)?.con_no_khoan || null;
-    const uuTien = docKhoan(body.khoan);
-    const chiTiet = chiaKhoan(no, soTien, uuTien.length ? uuTien : KHOAN_THU);
+    const uuTien = otoHp ? ["hoc_phi"] : docKhoan(body.khoan);
+    const chiTiet = otoHp ? { hoc_phi: soTien } : chiaKhoan(no, soTien, uuTien.length ? uuTien : KHOAN_THU);
     const soPhieu = await soPhieuTiep(new mssql.Request(tx));
     const ins = await new mssql.Request(tx)
       .input("sp", mssql.VarChar(30), soPhieu)
@@ -587,7 +638,24 @@ async function danhSachDot(query = {}) {
     GROUP BY d.id, d.ma_dot, d.nguon, d.nguoi, d.ghi_chu, d.created_at
     HAVING COUNT(h.id) > 0
     ORDER BY CASE WHEN SUM(${CHO_DUYET_DOT}) > 0 THEN 0 ELSE 1 END, d.created_at DESC`);
-  return r.recordset.map((d) => ({ ...d, tong_tien: Number(d.tong_tien) }));
+  const ds = r.recordset.map((d) => ({ ...d, tong_tien: Number(d.tong_tien) }));
+  // Ô tô: tổng tiền đợt = tiền tiếp sinh thu (TSHS + TSSK), không gồm học phí (kế toán thu ở màn ngoài)
+  if (query.loai !== "moto" && ds.length) {
+    const [ot, cfg] = await Promise.all([
+      pool.request().query(`SELECT ${NOP_KT_COLUMNS}, nop_kt_dot, nop_kt_so_tien FROM ${TABLE} h WITH (NOLOCK)
+        WHERE h.nop_kt_dot IN (${ds.map((d) => Number(d.id)).join(",")}) AND h.trang_thai <> 'bo_hoc' AND ${locLoaiTs("oto", "h.hang")}`),
+      getCauHinh(),
+    ]);
+    const byDot = new Map(ds.map((d) => [d.id, d]));
+    for (const hs of ot.recordset) {
+      const base = rowNopKt(hs, cfg);
+      if (!base.la_oto_ma) continue;
+      const kt = khopTong(base.khoan_tien, hs.nop_kt_so_tien);
+      const d = byDot.get(hs.nop_kt_dot);
+      if (d && kt) d.tong_tien -= kt.hoc_phi || 0;
+    }
+  }
+  return ds;
 }
 
 /**
@@ -628,18 +696,31 @@ function rowDot(hs, cfg, phieu, dotId) {
   const baoBoHoc = hs.bo_hoc_dot === dotId;
   const cuaHs = phieu.filter((p) => p.ho_so_id === hs.id);
   const soTienDong = base.bo_hoc ? 0 : hs.kt_duyet_at ? hs.nop_kt_so_tien : base.so_tien;
-  const khoanTien = khopTong(base.khoan_tien, soTienDong);
+  let khoanTien = khopTong(base.khoan_tien, soTienDong);
   const cn = congNoKhoan(khoanTien, cuaHs);
+  let daThuKhoan = cn?.da_thu_khoan || null;
+  let conNoKhoan = cn?.con_no_khoan || null;
+  let daThu = cuaHs.reduce((t, p) => t + (p.so_tien || 0), 0);
+  let soTienHien = soTienDong;
+  // Ô tô: đợt Tiếp sinh gửi lên chỉ là tiền tiếp sinh thu (TSHS + TSSK) — học phí kế toán thu ở màn ngoài
+  if (base.la_oto_ma && khoanTien) {
+    const chiTs = (o) => (o ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, KHOAN_TS_OTO.includes(k) ? v : 0])) : o);
+    khoanTien = chiTs(khoanTien);
+    daThuKhoan = chiTs(daThuKhoan);
+    conNoKhoan = chiTs(conNoKhoan);
+    daThu = KHOAN_TS_OTO.reduce((t, k) => t + (daThuKhoan?.[k] || 0), 0);
+    soTienHien = base.bo_hoc ? 0 : KHOAN_TS_OTO.reduce((t, k) => t + (khoanTien[k] || 0), 0);
+  }
   return {
     ...base,
     khoan_tien: khoanTien,
-    da_thu_khoan: cn?.da_thu_khoan || null,
-    con_no_khoan: cn?.con_no_khoan || null,
-    da_thu: cuaHs.reduce((t, p) => t + (p.so_tien || 0), 0),
+    da_thu_khoan: daThuKhoan,
+    con_no_khoan: conNoKhoan,
+    da_thu: daThu,
     dia_chi: hs.dia_chi,
     // báo bỏ học ở đợt này nhưng tiền đã gửi đợt trước -> không cộng tiền vào đợt này
-    // bỏ học -> 0 (số cũ: bo_hoc_so_tien_cu)
-    so_tien: soTienDong,
+    // bỏ học -> 0 (số cũ: bo_hoc_so_tien_cu); ô tô -> chỉ TSHS + TSSK
+    so_tien: soTienHien,
     bao_bo_hoc: baoBoHoc,
     da_gui_truoc: baoBoHoc && hs.nop_kt_dot !== dotId,
     xong: xongTrongDot(hs, dotId),
@@ -736,7 +817,8 @@ async function duyetDot(id, body = {}, nguoi) {
       const khoanTien = khopTong(rowNopKt(hs, cfg).khoan_tien, phaiThu);
       const no = congNoKhoan(khoanTien, phieuCu.recordset.filter((p) => p.ho_so_id === hid)).con_no_khoan;
       const chiTiet = {};
-      for (const k of khoan) if (no[k] > 0) chiTiet[k] = no[k];
+      const khoanDuyet = rowNopKt(hs, cfg).la_oto_ma ? khoan.filter((k) => KHOAN_TS_OTO.includes(k)) : khoan;
+      for (const k of khoanDuyet) if (no[k] > 0) chiTiet[k] = no[k];
       const canThu = Math.min(Object.values(chiTiet).reduce((t, v) => t + v, 0), Math.max(0, phaiThu - (hs.da_thu || 0)));
       const conNo = Math.max(0, phaiThu - (hs.da_thu || 0) - canThu);
       let phieu = null;

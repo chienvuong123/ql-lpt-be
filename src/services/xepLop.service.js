@@ -252,7 +252,7 @@ async function duDieuKien(query = {}) {
   const r = await req.query(`
     SELECT COUNT(*) AS total FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE ${w};
 
-    SELECT ${HV_COLUMNS}, CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, CONVERT(varchar(19), h.updated_at, 120) AS updated_at FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
+    SELECT ${HV_COLUMNS}, h.gplx_hang, h.gplx_so, CONVERT(varchar(10), h.gplx_ngay_cap, 23) AS gplx_ngay_cap, h.kham_suc_khoe, CONVERT(varchar(10), h.ngay_kham, 23) AS ngay_kham, CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, CONVERT(varchar(19), h.updated_at, 120) AS updated_at FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     WHERE ${w}
     ORDER BY ${cuDenMoi ? "COALESCE(h.thoi_gian_khai, h.created_at) ASC, h.id ASC" : "t.lan_thu_cuoi DESC, h.id DESC"}
     OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
