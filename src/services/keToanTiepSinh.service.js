@@ -592,7 +592,7 @@ async function danhSachDot(query = {}) {
 
 /**
  * Badge menu "Kế toán Mô-tô / Ô-tô": số việc kế toán cần xử lý
- * = học viên trong các đợt gửi chờ kế toán duyệt (giống thẻ "Chờ thu phí") + chuyển hạng chờ duyệt
+ * = những gì Tiếp sinh gửi lên chờ kế toán duyệt: HV trong đợt nộp KT của Tiếp sinh (không tính Đào tạo gửi) + chuyển hạng chờ duyệt
  */
 async function demCanXuLy() {
   await ensureTables();
@@ -603,7 +603,8 @@ async function demCanXuLy() {
       ISNULL(SUM(CASE WHEN ${oto} THEN 0 ELSE ${CHO_DUYET_DOT} END), 0) AS moto,
       ISNULL(SUM(CASE WHEN ${oto} THEN ${CHO_DUYET_DOT} ELSE 0 END), 0) AS oto
     FROM ${NOP_KT_TABLE} d WITH (NOLOCK)
-    JOIN ${TABLE} h WITH (NOLOCK) ON (h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id);
+    JOIN ${TABLE} h WITH (NOLOCK) ON (h.nop_kt_dot = d.id OR h.bo_hoc_dot = d.id)
+    WHERE ISNULL(d.nguon, 'tiep_sinh') = 'tiep_sinh';
     SELECT
       ISNULL(SUM(CASE WHEN ${oto} THEN 0 ELSE 1 END), 0) AS moto,
       ISNULL(SUM(CASE WHEN ${oto} THEN 1 ELSE 0 END), 0) AS oto

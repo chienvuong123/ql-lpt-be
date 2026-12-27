@@ -967,7 +967,7 @@ async function list(query = {}) {
   };
 }
 
-/** Số hồ sơ cần xử lý (chờ duyệt + cần bổ sung) theo luồng -> badge menu "Tiếp nhận Mô-tô / Ô-tô" */
+/** Badge menu "Tiếp nhận Mô-tô / Ô-tô": số hồ sơ đang chờ duyệt theo luồng (khớp thẻ "Đang chờ duyệt") */
 async function demCanXuLy() {
   await ensureTables();
   const pool = await connectSQL();
@@ -977,7 +977,7 @@ async function demCanXuLy() {
       SUM(CASE WHEN ${oto} THEN 0 ELSE 1 END) AS moto,
       SUM(CASE WHEN ${oto} THEN 1 ELSE 0 END) AS oto
     FROM ${TS_TABLE} WITH (NOLOCK)
-    WHERE trang_thai IN ('cho_duyet', 'can_bo_sung') OR can_bo_sung_sau = 1`);
+    WHERE trang_thai = 'cho_duyet'`);
   const x = r.recordset[0] || {};
   return { moto: x.moto || 0, oto: x.oto || 0 };
 }
