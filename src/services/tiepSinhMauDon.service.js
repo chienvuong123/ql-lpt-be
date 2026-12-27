@@ -12,6 +12,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const JSZip = require("jszip");
 
 const TEMPLATE_DIR = path.join(__dirname, "..", "templates", "tiep-sinh");
@@ -71,7 +72,9 @@ async function docCauHinhMau() {
     const pool = await connectSQL();
     const r = await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).query(`SELECT gia_tri FROM ${CFG_TABLE} WHERE khoa = @k`);
     const v = JSON.parse(r.recordset[0]?.gia_tri || "{}");
-    return Object.fromEntries(LUONG.map((l) => [l, v[l]?.thu_muc ? { thu_muc: String(v[l].thu_muc), ten: String(v[l].ten || "") } : null]));
+    return Object.fromEntries(LUONG.map((l) => [l, v[l]?.thu_muc
+      ? { thu_muc: String(v[l].thu_muc), ten: String(v[l].ten || ""), goc: v[l].goc ? String(v[l].goc) : null }
+      : null]));
   } catch {
     return { moto: null, oto: null };
   }
@@ -126,20 +129,62 @@ function hopHang(info, hs) {
 }
 const tenHienThi = (f) => String(f).replace(/\.docx$/i, "").replace(/^\s*\d+\s*[.\-_)]\s*/, "").trim();
 
+/**
+ * Thư mục gốc trên máy chủ ứng với thư mục vừa chọn ở trình duyệt (khi máy chủ chạy trên chính máy có thư mục đó):
+ * tìm thư mục cùng tên ở Desktop / Documents / Downloads của các tài khoản Windows và gốc các ổ đĩa (sâu 1 cấp),
+ * khớp khi có đủ các file Word đã tải lên với nội dung giống hệt. Không thấy -> null (dùng bản tải lên).
+ */
+function timThuMucGoc(ten, bufs) {
+  if (!ten || !bufs.length) return null;
+  const goc = new Set();
+  const them = (p) => { try { if (fs.statSync(p).isDirectory()) goc.add(p); } catch { /* bỏ qua */ } };
+  const nguoiDung = [os.homedir()];
+  try { for (const d of fs.readdirSync("C:\\Users", { withFileTypes: true })) if (d.isDirectory()) nguoiDung.push(path.join("C:\\Users", d.name)); } catch { /* không phải Windows */ }
+  for (const u of nguoiDung) for (const sub of ["Desktop", "Documents", "Downloads", "OneDrive\\Desktop", "OneDrive\\Documents", ""]) them(path.join(u, sub));
+  for (const o of "CDEFGH") them(`${o}:\\`);
+  const ungVien = new Set();
+  for (const g of goc) {
+    ungVien.add(path.join(g, ten));
+    try {
+      for (const d of fs.readdirSync(g, { withFileTypes: true })) {
+        if (d.isDirectory() && !/^(\$|Windows$|Program|AppData$|node_modules$)/i.test(d.name)) ungVien.add(path.join(g, d.name, ten));
+      }
+    } catch { /* không đọc được */ }
+  }
+  const taiLen = path.join(BIEU_MAU_DIR, "tai-len");
+  for (const dir of ungVien) {
+    if (dir.startsWith(taiLen)) continue;
+    try {
+      if (bufs.every((f) => fs.readFileSync(path.join(dir, f.ten)).equals(f.buf))) return dir;
+    } catch { /* không khớp */ }
+  }
+  return null;
+}
+/** Thư mục để đọc mẫu: thư mục gốc trên máy (nếu còn) hoặc bản đã tải lên */
+function thuMucDoc(c) {
+  if (c.goc) {
+    try { if (fs.statSync(c.goc).isDirectory()) return c.goc; } catch { /* thư mục gốc đã bị xoá / đổi tên */ }
+  }
+  return c.thu_muc;
+}
+
 /** Biểu mẫu của luồng (thư mục đã chọn); không có thư mục -> { co_thu_muc: false } */
 async function dsBieuMau(luong, cfg) {
   kiemLuong(luong);
   const c = (cfg || (await docCauHinhMau()))[luong];
   if (!c) return { luong, co_thu_muc: false, mau: [] };
+  const dir = thuMucDoc(c);
   let files = [];
   try {
-    files = fs.readdirSync(c.thu_muc, { withFileTypes: true }).filter((d) => d.isFile() && laDocx(d.name)).map((d) => d.name)
+    files = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && laDocx(d.name)).map((d) => d.name)
       .sort((a, b) => a.localeCompare(b, "vi", { numeric: true }));
   } catch {
     return { luong, co_thu_muc: true, ten_thu_muc: c.ten, loi: "Không đọc được thư mục biểu mẫu trên máy chủ, hãy chọn lại thư mục", mau: [] };
   }
   return {
-    luong, co_thu_muc: true, ten_thu_muc: c.ten,
+    luong, co_thu_muc: true, ten_thu_muc: c.ten, dir,
+    // goc: đọc trực tiếp thư mục trên máy (sửa file Word + lưu là in theo bản mới); null: bản đã tải lên
+    goc: dir === c.goc ? c.goc : null,
     mau: files.map((f) => ({ file: f, ten: tenHienThi(f), chi_hang: hangCuaFile(f)?.nhan || null })),
   };
 }
@@ -166,7 +211,7 @@ async function taiLenThuMuc(body = {}) {
   fs.mkdirSync(dir, { recursive: true });
   for (const f of bufs) fs.writeFileSync(path.join(dir, f.ten), f.buf);
   const cfg = await docCauHinhMau();
-  cfg[luong] = { thu_muc: dir, ten: sach(body.ten_thu_muc) || luong };
+  cfg[luong] = { thu_muc: dir, ten: sach(body.ten_thu_muc) || luong, goc: timThuMucGoc(sach(body.ten_thu_muc), bufs) };
   await ghiCauHinhMau(cfg);
   return dsBieuMau(luong, cfg);
 }
@@ -716,8 +761,7 @@ async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   const ds = await dsBieuMau(luongCua(hs));
   const m = ds.mau.find((x) => x.file === tenFile);
   if (!m) throw loiMau("Không tìm thấy biểu mẫu trong thư mục đã chọn");
-  const cfg = await docCauHinhMau();
-  const buf = fs.readFileSync(path.join(cfg[ds.luong].thu_muc, m.file));
+  const buf = fs.readFileSync(path.join(ds.dir, m.file));
   const zip = await JSZip.loadAsync(buf);
   let xml = await zip.file("word/document.xml").async("string");
   const ctx = { chu_de: "cccd", ngayLam: docNgayLamDon(ngay, hs), tien: hocPhi(hs, cauHinh) || null };
@@ -762,5 +806,5 @@ chuanBiThuMucMau();
 
 module.exports = {
   MAU_DON, MAU_CHUNG, taoMauDon, mauTheoHang, docSoTien, mauDaSua, BIEU_MAU_DIR,
-  dsBieuMau, dsBieuMauCho, taiLenThuMuc, boThuMuc, taoMauDonFile, luongCua,
+  dsBieuMau, dsBieuMauCho, taiLenThuMuc, boThuMuc, taoMauDonFile, luongCua, timThuMucGoc, docCauHinhMau, ghiCauHinhMau,
 };
