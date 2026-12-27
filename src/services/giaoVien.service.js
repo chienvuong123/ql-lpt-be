@@ -227,7 +227,7 @@ async function nhapXml(file, nguoi = null) {
 
 // ─── Danh sách ─────────────────────────────
 // Loại GV: ô tô / mô tô / lý thuyết — đọc từ "Loại hình đào tạo" của Sở
-const LOAI_SQL = `(CASE WHEN g.loai_hinh_dao_tao LIKE N'%ô tô%' THEN 'oto' WHEN g.loai_hinh_dao_tao LIKE N'%mô tô%' THEN 'moto'
+const LOAI_SQL = `(CASE WHEN g.loai_hinh_dao_tao LIKE N'%mô tô%' THEN 'moto' WHEN g.loai_hinh_dao_tao LIKE N'%ô tô%' THEN 'oto'
   WHEN g.loai_hinh_dao_tao LIKE N'%lý thuyết%' THEN 'ly_thuyet' ELSE 'khac' END)`;
 const COT_DS = `g.id, g.ma_gv, g.ma_csdt, g.ho_ten, g.ho_ten_dem, g.ten, CONVERT(varchar(10), g.ngay_sinh, 23) AS ngay_sinh, g.gioi_tinh, g.cccd,
   g.noi_cu_tru, g.dien_thoai, g.hinh_thuc_tuyen_dung, g.trinh_do_van_hoa, g.trinh_do_chuyen_mon, g.trinh_do_su_pham, g.hang_gplx,
@@ -288,4 +288,97 @@ async function anh(id) {
   return r.recordset[0]?.anh || null;
 }
 
-module.exports = { nhapXml, danhSach, anh, _internal: { GV_TABLE, docXml } };
+/** Mã GV lý thuyết tiếp theo: LP001, LP002, ... (tịnh tiến theo mã LP lớn nhất) */
+async function maLpTiepTheo(pool) {
+  if (!pool) { await ensureTables(); pool = await connectSQL(); }
+  const r = await pool.request().query(`SELECT MAX(TRY_CONVERT(int, SUBSTRING(ma_gv, 3, 18))) AS m FROM ${GV_TABLE}
+    WHERE ma_gv LIKE 'LP[0-9]%' AND SUBSTRING(ma_gv, 3, 18) NOT LIKE '%[^0-9]%'`);
+  return `LP${String((Number(r.recordset[0]?.m) || 0) + 1).padStart(3, "0")}`;
+}
+
+// ─── Thêm / sửa giáo viên trên phần mềm ─────────────────────────────
+const NOI_DUNG_DT = ["Thực hành", "Lý thuyết", "Lý thuyết và Thực hành"];
+const ngayIso = (v) => {
+  const s = chuoi(v, 10);
+  if (!s) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw httpError(400, `Ngày không hợp lệ: ${s}`);
+  return s;
+};
+
+/**
+ * Tạo (id null) / sửa giáo viên. body: các cột như bảng + loai_gv ("oto" | "moto") + noi_dung_dt + anh (base64, tuỳ chọn).
+ * Mã GV để trống -> tự cấp mã tiếp theo. Loại hình ĐT ghi theo mẫu của Sở: "Loại: GV ô tô - NDĐT: Lý thuyết và Thực hành".
+ */
+async function luu(id, body = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const hoTen = chuoi(body.ho_ten, 160)?.replace(/\s+/g, " ");
+  if (!hoTen) throw httpError(400, "Nhập họ và tên giáo viên");
+  const nd = chuoi(body.noi_dung_dt, 50);
+  if (!NOI_DUNG_DT.includes(nd)) throw httpError(400, "Chọn nội dung đào tạo: Thực hành / Lý thuyết / Lý thuyết và Thực hành");
+  if (!id && nd !== "Lý thuyết") throw httpError(400, "Chỉ thêm mới giáo viên lý thuyết (giáo viên thực hành lấy từ file XML của Sở)");
+  const loai = body.loai_gv === "moto" ? "mô tô" : "ô tô";
+  const cccd = chuoi(body.cccd, 20);
+  if (cccd && !/^\d{9,12}$/.test(cccd)) throw httpError(400, "CCCD phải gồm 9–12 chữ số");
+  const tach = hoTen.lastIndexOf(" ");
+  const g = {
+    ho_ten: hoTen,
+    ho_ten_dem: tach > 0 ? hoTen.slice(0, tach) : "",
+    ten: tach > 0 ? hoTen.slice(tach + 1) : hoTen,
+    ngay_sinh: ngayIso(body.ngay_sinh),
+    gioi_tinh: ["Nam", "Nữ"].includes(body.gioi_tinh) ? body.gioi_tinh : null,
+    cccd,
+    noi_cu_tru: chuoi(body.noi_cu_tru, 255),
+    dien_thoai: chuoi(body.dien_thoai, 20),
+    hinh_thuc_tuyen_dung: chuoi(body.hinh_thuc_tuyen_dung, 100),
+    trinh_do_van_hoa: chuoi(body.trinh_do_van_hoa, 100),
+    trinh_do_chuyen_mon: chuoi(body.trinh_do_chuyen_mon, 100),
+    trinh_do_su_pham: chuoi(body.trinh_do_su_pham, 255),
+    hang_gplx: chuoi(body.hang_gplx, 50),
+    ngay_cap_gplx: ngayIso(body.ngay_cap_gplx),
+    ngay_hh_gplx: ngayIso(body.ngay_hh_gplx),
+    tham_nien: chuoi(body.tham_nien, 20),
+    so_qd_gcn: chuoi(body.so_qd_gcn, 30),
+    ngay_qd_gcn: ngayIso(body.ngay_qd_gcn),
+    loai_hinh_dao_tao: `Loại: GV ${loai} - NDĐT: ${nd}`,
+    hang_duoc_dao_tao: chuoi(body.hang_duoc_dao_tao, 50),
+    ghi_chu: chuoi(body.ghi_chu, 500),
+  };
+  const cot = COT.filter(([k]) => k in g);
+  let ma = chuoi(body.ma_gv, 20);
+  if (!id && /lý thuyết/i.test(nd)) {
+    ma = await maLpTiepTheo(pool); // GV lý thuyết thêm mới: mã luôn tự sinh LP001, LP002, ...
+  } else if (!ma && !id) {
+    // mã tiếp theo: số lớn nhất trong các mã toàn số + 1
+    const r = await pool.request().query(`SELECT MAX(TRY_CONVERT(bigint, ma_gv)) AS m FROM ${GV_TABLE} WHERE ma_gv NOT LIKE '%[^0-9]%'`);
+    ma = String((Number(r.recordset[0]?.m) || 0) + 1);
+  }
+  if (ma) {
+    const t = await pool.request().input("ma", mssql.VarChar(20), ma).input("id", mssql.Int, id ? Number(id) : 0)
+      .query(`SELECT TOP 1 ho_ten FROM ${GV_TABLE} WHERE ma_gv = @ma AND id <> @id`);
+    if (t.recordset[0]) throw httpError(400, `Mã GV ${ma} đã có (${t.recordset[0].ho_ten})`);
+  }
+  if (cccd) {
+    const t = await pool.request().input("c", mssql.VarChar(20), cccd).input("id", mssql.Int, id ? Number(id) : 0)
+      .query(`SELECT TOP 1 ho_ten, ma_gv FROM ${GV_TABLE} WHERE cccd = @c AND id <> @id`);
+    if (t.recordset[0]) throw httpError(400, `CCCD ${cccd} đã có ở giáo viên ${t.recordset[0].ho_ten} (mã ${t.recordset[0].ma_gv})`);
+  }
+  const anhMoi = body.anh ? await thuNhoAnh(String(body.anh).replace(/^data:[^,]*,/, "")) : null;
+  if (body.anh && !anhMoi) throw httpError(400, "Ảnh không hợp lệ");
+  const q = pool.request().input("anh", mssql.VarBinary(mssql.MAX), anhMoi);
+  for (const [k, t] of cot) q.input(k, t, g[k] || null);
+  const val = (k, kieu) => (kieu === "date" ? `CONVERT(date, @${k}, 23)` : `@${k}`);
+  if (id) {
+    q.input("id", mssql.Int, Number(id)).input("ma_gv", mssql.VarChar(20), ma);
+    const r = await q.query(`UPDATE ${GV_TABLE} SET ${ma ? "ma_gv = @ma_gv, " : ""}${cot.map(([k, , kieu]) => `${k} = ${val(k, kieu)}`).join(", ")},
+      anh = COALESCE(@anh, anh), updated_at = GETDATE() WHERE id = @id; SELECT @@ROWCOUNT AS n`);
+    if (!r.recordset[0].n) throw httpError(404, "Không tìm thấy giáo viên");
+    return { id: Number(id), ma_gv: ma };
+  }
+  q.input("ma_gv", mssql.VarChar(20), ma);
+  const r = await q.query(`INSERT INTO ${GV_TABLE} (ma_gv, ${cot.map(([k]) => k).join(", ")}, anh) OUTPUT INSERTED.id
+    VALUES (@ma_gv, ${cot.map(([k, , kieu]) => val(k, kieu)).join(", ")}, @anh)`);
+  return { id: r.recordset[0].id, ma_gv: ma };
+}
+
+module.exports = { nhapXml, danhSach, anh, luu, maLpTiepTheo, NOI_DUNG_DT, _internal: { GV_TABLE, docXml } };

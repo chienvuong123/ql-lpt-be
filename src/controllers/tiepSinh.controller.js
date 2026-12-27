@@ -149,6 +149,7 @@ module.exports = {
   tdThongTin: wrap((req) => tienDo.luuThongTin(req.params.id, req.body), "Đã lưu"),
   tdTaoNhom: wrap((req) => tienDo.luuNhom(req.params.id, null, req.body), "Đã thêm nhóm"),
   tdSuaNhom: wrap((req) => tienDo.luuNhom(req.params.id, req.params.nhomId, req.body), "Đã cập nhật nhóm"),
+  tdLyThuyet: wrap((req) => tienDo.luuLyThuyet(req.params.id, req.body), "Đã lưu giáo viên lý thuyết"),
   tdXoaNhom: wrap((req) => tienDo.xoaNhom(req.params.id, req.params.nhomId), "Đã xoá nhóm"),
   tdGanNhom: wrap((req) => tienDo.ganNhom(req.params.id, req.body), "Đã cập nhật nhóm"),
   tdTuDong: wrap((req) => tienDo.tuDongGhep(req.params.id), "Đã ghép đề xuất"),
@@ -156,6 +157,9 @@ module.exports = {
   tdDieuChinhHv: wrap((req) => tienDo.dieuChinhHocVien(req.params.id, req.body, nguoiThaoTac(req)), "Đã cập nhật học viên"),
   // Danh sách giáo viên (nhập XML của Sở)
   gvDanhSach: wrap((req) => giaoVien.danhSach(req.query), "Lấy danh sách giáo viên thành công"),
+  gvMaLp: wrap(async () => ({ ma_gv: await giaoVien.maLpTiepTheo() }), "Mã GV lý thuyết tiếp theo"),
+  gvThem: wrap((req) => giaoVien.luu(null, req.body), "Đã thêm giáo viên"),
+  gvSua: wrap((req) => giaoVien.luu(req.params.id, req.body), "Đã cập nhật giáo viên"),
   gvNhapXml: wrap((req) => giaoVien.nhapXml(req.file, nguoiThaoTac(req)), "Đã nhập danh sách giáo viên"),
   gvAnh: async (req, res, next) => {
     try {

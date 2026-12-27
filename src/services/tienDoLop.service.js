@@ -21,6 +21,7 @@ const canXeB1 = (hang) => ["B2", "C1"].includes(String(hang || "").toUpperCase()
 const NHOM_TABLE = "lop_nhom_gv_xe";
 const XE_TABLE = "xe";
 const DK_TABLE = "dang_ky_xe_gv";
+const GV_TABLE = "giao_vien_dao_tao"; // danh sách giáo viên nhập XML từ Sở
 const HV_MOI_NHOM = 5;
 const HANG_MO_TO = ["A", "A1"]; // mô tô: không bắt buộc xe tập lái
 
@@ -44,6 +45,8 @@ function ensureTables() {
         CREATE INDEX IX_${NHOM_TABLE}_lop ON ${NHOM_TABLE}(lop_id);
       END
       IF COL_LENGTH('${NHOM_TABLE}', 'xe_b1') IS NULL ALTER TABLE ${NHOM_TABLE} ADD xe_b1 NVARCHAR(50) NULL;
+      -- Lý thuyết: cả lớp 1 giáo viên lý thuyết phụ trách (phòng học dùng chung cột phong_hoc của lớp)
+      IF COL_LENGTH('${LOP_TABLE}', 'gv_ly_thuyet') IS NULL ALTER TABLE ${LOP_TABLE} ADD gv_ly_thuyet NVARCHAR(255) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'ngay_ket_thuc') IS NULL ALTER TABLE ${LOP_TABLE} ADD ngay_ket_thuc DATE NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'ghi_chu_tien_do') IS NULL ALTER TABLE ${LOP_TABLE} ADD ghi_chu_tien_do NVARCHAR(1000) NULL;
       IF COL_LENGTH('${LOP_TABLE}', 'xac_thuc_at') IS NULL ALTER TABLE ${LOP_TABLE} ADD xac_thuc_at DATETIME NULL;
@@ -58,6 +61,18 @@ function ensureTables() {
 
 const laMoTo = (hang) => HANG_MO_TO.includes(String(hang || "").toUpperCase());
 const chuanBienSo = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+/** Giáo viên của Sở có nội dung đào tạo lý thuyết (bảng danh sách GV nhập từ XML; chưa có bảng -> rỗng) */
+async function gvLyThuyetCuaSo(pool) {
+  try {
+    const r = await pool.request().query(`
+      SELECT DISTINCT LTRIM(RTRIM(ho_ten)) AS ten FROM ${GV_TABLE} WITH (NOLOCK)
+      WHERE loai_hinh_dao_tao LIKE N'%lý thuyết%' AND ho_ten IS NOT NULL ORDER BY 1`);
+    return r.recordset.map((x) => x.ten);
+  } catch {
+    return [];
+  }
+}
 
 /** Danh sách xe tập lái (theo hạng) + giáo viên kèm xe hay dùng gần nhất */
 async function goiY(hang) {
@@ -81,10 +96,20 @@ async function goiY(hang) {
       GROUP BY giao_vien
     ) g
     JOIN ${DK_TABLE} x WITH (NOLOCK) ON x.id = g.id_cuoi
-    ORDER BY g.id_cuoi DESC;`);
+    ORDER BY g.id_cuoi DESC;
+
+    -- Giáo viên lý thuyết đã phân công cho lớp trước đây (gần nhất trước)
+    SELECT LTRIM(RTRIM(gv_ly_thuyet)) AS ten, MAX(id) AS id_cuoi FROM ${LOP_TABLE} WITH (NOLOCK)
+    WHERE gv_ly_thuyet IS NOT NULL AND LTRIM(RTRIM(gv_ly_thuyet)) <> '' GROUP BY LTRIM(RTRIM(gv_ly_thuyet)) ORDER BY MAX(id) DESC;
+
+    -- Phòng học đã dùng ở các lớp
+    SELECT DISTINCT LTRIM(RTRIM(phong_hoc)) AS p FROM ${LOP_TABLE} WITH (NOLOCK)
+    WHERE phong_hoc IS NOT NULL AND LTRIM(RTRIM(phong_hoc)) <> '' ORDER BY 1;`);
   return {
     xe: r.recordsets[0],
     giao_vien: r.recordsets[1].map((g) => ({ ten: g.giao_vien, xe_b1: g.xe_b1, xe_b2: g.xe_b2, so_hv: g.so_hv })),
+    gv_ly_thuyet: [...new Set([...r.recordsets[2].map((g) => g.ten), ...(await gvLyThuyetCuaSo(pool))])].map((ten) => ({ ten })),
+    phong_hoc: r.recordsets[3].map((x) => x.p),
   };
 }
 
@@ -161,7 +186,7 @@ async function chiTiet(id) {
   const goc = await layLop(pool, id);
   const ext = await pool.request().input("id", mssql.Int, goc.id).query(`
     SELECT CONVERT(varchar(10), ngay_ket_thuc, 23) AS ngay_ket_thuc, ghi_chu_tien_do,
-      CONVERT(varchar(19), xac_thuc_at, 120) AS xac_thuc_at, nguoi_xac_thuc FROM ${LOP_TABLE} WHERE id = @id`);
+      CONVERT(varchar(19), xac_thuc_at, 120) AS xac_thuc_at, nguoi_xac_thuc, gv_ly_thuyet, phong_hoc FROM ${LOP_TABLE} WHERE id = @id`);
   const lop = { ...rowKhaiGiang(goc), ...ext.recordset[0] };
   const [hv, nhom] = await Promise.all([
     pool.request().input("id", mssql.Int, lop.id).query(`
@@ -198,6 +223,9 @@ async function chiTiet(id) {
     if (trung.length) trung.forEach((t) => canhBao.push({ muc: "error", text: `Trùng lịch: ${t}` }));
     else canhBao.push({ muc: "ok", text: "Không trùng lịch với lớp khác" });
   }
+  canhBao.push(lop.gv_ly_thuyet
+    ? { muc: "ok", text: `Giáo viên lý thuyết: ${lop.gv_ly_thuyet}` }
+    : { muc: "warn", text: "Chưa có giáo viên lý thuyết phụ trách lớp" });
   const conLai = hocVien.length - daGhep;
   canhBao.push(conLai ? { muc: "warn", text: `Còn ${conLai} học viên chưa ghép nhóm` } : { muc: "ok", text: "Tất cả học viên đã được ghép nhóm" });
   if (!lop.ngay_ket_thuc) canhBao.push({ muc: "warn", text: "Chưa nhập ngày dự kiến kết thúc" });
@@ -261,6 +289,17 @@ async function luuNhom(lopId, nhomId, body = {}) {
       .query(`INSERT INTO ${NHOM_TABLE} (lop_id, stt, giao_vien, xe, xe_b1)
               SELECT @lop, ISNULL(MAX(stt), 0) + 1, @gv, @xe, @b1 FROM ${NHOM_TABLE} WHERE lop_id = @lop`);
   }
+  return chiTiet(lop.id);
+}
+
+/** Lý thuyết: 1 giáo viên lý thuyết phụ trách cả lớp + phòng học (mọi học viên của lớp thuộc giáo viên này) */
+async function luuLyThuyet(lopId, body = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const lop = await canSua(pool, lopId);
+  await pool.request().input("id", mssql.Int, lop.id)
+    .input("gv", mssql.NVarChar(255), chuoi(body.gv_ly_thuyet)).input("ph", mssql.NVarChar(255), chuoi(body.phong_hoc))
+    .query(`UPDATE ${LOP_TABLE} SET gv_ly_thuyet = @gv, phong_hoc = @ph WHERE id = @id`);
   return chiTiet(lop.id);
 }
 
@@ -493,4 +532,4 @@ async function xacThuc(id, nguoi = null, huy = false) {
   return chiTiet(ct.lop.id);
 }
 
-module.exports = { chiTiet, goiY, luuThongTin, luuNhom, xoaNhom, ganNhom, tuDongGhep, xacThuc, ungVien, dieuChinhHocVien };
+module.exports = { chiTiet, goiY, luuThongTin, luuNhom, luuLyThuyet, xoaNhom, ganNhom, tuDongGhep, xacThuc, ungVien, dieuChinhHocVien };

@@ -66,6 +66,9 @@ const uploadXmlGv = multer({
 }).single("file");
 router.get("/giao-vien", c.gvDanhSach);
 router.post("/giao-vien/nhap-xml", uploadXmlGv, c.gvNhapXml);
+router.get("/giao-vien/ma-lp-tiep-theo", c.gvMaLp);
+router.post("/giao-vien", c.gvThem);
+router.put("/giao-vien/:id", c.gvSua);
 router.get("/giao-vien/:id/anh", c.gvAnh);
 router.get("/xep-lop/oto/xe", c.otoXe);
 router.get("/xep-lop/oto/giao-vien", c.otoGiaoVien);
@@ -95,6 +98,7 @@ router.put("/tien-do/lop/:id", c.tdThongTin);
 router.post("/tien-do/lop/:id/nhom", c.tdTaoNhom);
 router.put("/tien-do/lop/:id/nhom/:nhomId", c.tdSuaNhom);
 router.delete("/tien-do/lop/:id/nhom/:nhomId", c.tdXoaNhom);
+router.put("/tien-do/lop/:id/ly-thuyet", c.tdLyThuyet); // 1 GV lý thuyết phụ trách cả lớp
 router.post("/tien-do/lop/:id/gan-nhom", c.tdGanNhom);
 router.post("/tien-do/lop/:id/tu-dong-ghep", c.tdTuDong);
 router.post("/tien-do/lop/:id/xac-thuc", c.tdXacThuc);
