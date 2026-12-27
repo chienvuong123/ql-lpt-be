@@ -122,14 +122,17 @@ const docKhoan = (v) => {
 };
 
 // Số đã thu của từng hồ sơ
-const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, MAX(p.created_at) AS lan_thu_cuoi
+const DA_THU_APPLY = `OUTER APPLY (SELECT ISNULL(SUM(p.so_tien), 0) AS da_thu, MAX(p.created_at) AS lan_thu_cuoi,
+    ISNULL(SUM(CASE WHEN p.chi_tiet IS NULL OR p.chi_tiet LIKE '%hoc_phi%' THEN p.so_tien ELSE 0 END), 0) AS da_thu_hp
   FROM ${PHIEU_TABLE} p WITH (NOLOCK) WHERE p.ho_so_id = h.id) t`;
 // Phạm vi kế toán ("Danh sách"): học viên tiếp sinh đã duyệt / đã in / cần bổ sung (+ mọi hồ sơ đã trình KT)
 // + học viên bỏ học (đã từng được duyệt) — vẫn hiện, tô đỏ
 // + HV nhập DS hàng loạt ở màn Vào khóa (vào học trước, thu học phí sau)
 const PHAM_VI_SQL = `(h.nop_kt_at IS NOT NULL OR h.nhap_vao_khoa = 1 OR h.trang_thai IN ('da_duyet', 'da_in', 'can_bo_sung') OR (h.trang_thai = 'bo_hoc' AND h.duyet_at IS NOT NULL))`;
 // Đã thu: tiếp sinh trình lên + kế toán duyệt thu, hoặc kế toán tự thu (đã có phiếu thu)
-const DA_THU_SQL = "(t.da_thu > 0 OR h.kt_duyet_at IS NOT NULL)";
+// Ô tô: duyệt đợt Tiếp sinh chỉ thu TSHS / TSSK -> "đã thu" khi kế toán đã thu học phí (phiếu có học phí / phiếu cũ không tách khoản)
+const DA_THU_SQL = `(CASE WHEN ${locLoaiTs("oto", "h.hang")} THEN CASE WHEN t.da_thu_hp > 0 THEN 1 ELSE 0 END
+  WHEN t.da_thu > 0 OR h.kt_duyet_at IS NOT NULL THEN 1 ELSE 0 END = 1)`;
 const TRANG_THAI_SQL = {
   danh_sach: "1 = 1",
   da_thu: DA_THU_SQL,
@@ -317,6 +320,12 @@ async function thongKe(query = {}) {
   // Lọc theo bên gửi (Tiếp sinh / Đào tạo): hồ sơ theo điều kiện, phiếu thu theo hồ sơ của phiếu
   const loc = locNguon(query);
   const locPhieu = loc === "1 = 1" ? "1 = 1" : `EXISTS (SELECT 1 FROM ${TABLE} h WITH (NOLOCK) WHERE h.id = ${PHIEU_TABLE}.ho_so_id AND ${loc})`;
+  // Ô tô: TSHS / TSSK là tiền Tiếp sinh thu (duyệt ở đợt) -> không tính vào tiền / số HV kế toán thu
+  const laOto = `EXISTS (SELECT 1 FROM ${TABLE} h WITH (NOLOCK) WHERE h.id = ${PHIEU_TABLE}.ho_so_id AND ${locLoaiTs("oto", "h.hang")})`;
+  const chiTsOto = `(${PHIEU_TABLE}.chi_tiet IS NOT NULL AND ${PHIEU_TABLE}.chi_tiet NOT LIKE '%hoc_phi%' AND ${laOto})`;
+  const hvId = "CASE WHEN chi_ts_oto = 1 THEN NULL ELSE ho_so_id END";
+  // bảng phiếu + cờ chi_ts_oto (giữ tên bảng để ${locPhieu} dùng được)
+  const phieuCo = `(SELECT ${PHIEU_TABLE}.*, CASE WHEN ${chiTsOto} THEN 1 ELSE 0 END AS chi_ts_oto FROM ${PHIEU_TABLE} WITH (NOLOCK)) AS ${PHIEU_TABLE}`;
   const r = await pool.request().input("tu", mssql.VarChar(10), ky.tu).input("den", mssql.VarChar(10), ky.den).query(`
     DECLARE @d DATE = CAST(GETDATE() AS DATE);
     -- kỳ đang xem [@k0, @k1) và kỳ trước cùng độ dài [@t0, @k0)
@@ -353,17 +362,17 @@ async function thongKe(query = {}) {
 
     -- 1: tiền thu
     SELECT
-      COUNT(DISTINCT CASE WHEN created_at >= @k0 AND created_at < @k1 THEN ho_so_id END) AS hv_thu_ky,
-      COUNT(DISTINCT CASE WHEN created_at >= @t0 AND created_at < @k0 THEN ho_so_id END) AS hv_thu_ky_truoc,
+      COUNT(DISTINCT CASE WHEN created_at >= @k0 AND created_at < @k1 THEN ${hvId} END) AS hv_thu_ky,
+      COUNT(DISTINCT CASE WHEN created_at >= @t0 AND created_at < @k0 THEN ${hvId} END) AS hv_thu_ky_truoc,
       ISNULL(SUM(CASE WHEN created_at >= @k0 AND created_at < @k1 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_ky,
       ISNULL(SUM(CASE WHEN created_at >= @t0 AND created_at < @k0 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_ky_truoc,
-      COUNT(DISTINCT CASE WHEN created_at >= @d THEN ho_so_id END) AS hv_thu_hom_nay,
-      COUNT(DISTINCT CASE WHEN created_at >= @y AND created_at < @d THEN ho_so_id END) AS hv_thu_hom_qua,
+      COUNT(DISTINCT CASE WHEN created_at >= @d THEN ${hvId} END) AS hv_thu_hom_nay,
+      COUNT(DISTINCT CASE WHEN created_at >= @y AND created_at < @d THEN ${hvId} END) AS hv_thu_hom_qua,
       ISNULL(SUM(CASE WHEN created_at >= @d THEN CAST(so_tien AS BIGINT) END), 0) AS tien_hom_nay,
       ISNULL(SUM(CASE WHEN created_at >= @y AND created_at < @d THEN CAST(so_tien AS BIGINT) END), 0) AS tien_hom_qua,
       ISNULL(SUM(CASE WHEN created_at >= @m0 THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang,
       ISNULL(SUM(CASE WHEN created_at >= @pm0 AND created_at < @pmCut THEN CAST(so_tien AS BIGINT) END), 0) AS tien_thang_truoc_cung_ky
-    FROM ${PHIEU_TABLE} WITH (NOLOCK) WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END AND ${locPhieu};
+    FROM ${phieuCo} WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END AND ${locPhieu};
 
     -- 2: tiền thu theo ngày trong tháng (biểu đồ)
     SELECT CONVERT(varchar(10), CAST(created_at AS DATE), 23) AS ngay, SUM(CAST(so_tien AS BIGINT)) AS tien
@@ -381,16 +390,37 @@ async function thongKe(query = {}) {
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY}
     WHERE ${PHAM_VI_SQL} AND ${TRANG_THAI_SQL.cong_no} AND ${loc}
       AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) >= @k0 AND COALESCE(h.nop_kt_at, h.duyet_at, h.created_at) < @k1;
+
+    -- 5: phiếu ô tô có TSHS / TSSK (trừ khỏi tiền kế toán thu)
+    SELECT so_tien, chi_tiet, CONVERT(varchar(10), CAST(created_at AS DATE), 23) AS ngay,
+      CASE WHEN created_at >= @k0 AND created_at < @k1 THEN 1 ELSE 0 END AS ky,
+      CASE WHEN created_at >= @t0 AND created_at < @k0 THEN 1 ELSE 0 END AS ky_truoc,
+      CASE WHEN created_at >= @d THEN 1 ELSE 0 END AS hom_nay,
+      CASE WHEN created_at >= @y AND created_at < @d THEN 1 ELSE 0 END AS hom_qua,
+      CASE WHEN created_at >= @m0 THEN 1 ELSE 0 END AS thang,
+      CASE WHEN created_at >= @pm0 AND created_at < @pmCut THEN 1 ELSE 0 END AS thang_truoc
+    FROM ${PHIEU_TABLE} WITH (NOLOCK)
+    WHERE created_at >= CASE WHEN @t0 < @pm0 THEN @t0 ELSE @pm0 END AND ${locPhieu}
+      AND (chi_tiet LIKE '%phi_sk%' OR chi_tiet LIKE '%phi_khac%') AND ${laOto};
   `);
   // Hồ sơ chưa trình KT chưa chốt số phải thu -> tính theo dữ liệu hiện tại (theo lô, tránh giới hạn tham số SQL)
   const choThu = r.recordsets[4];
   let tienChoThu = 0;
   for (let i = 0; i < choThu.length; i += 1000) {
-    const lo = await boSungPhaiThu(pool, choThu.slice(i, i + 1000));
+    const lo = await chiHocPhiOto(pool, await boSungPhaiThu(pool, choThu.slice(i, i + 1000)));
     tienChoThu += lo.reduce((s, x) => s + Math.max(0, Number(x.phai_thu || 0) - Number(x.da_thu || 0)), 0);
   }
   const pct = (a, b) => (b ? Math.round(((a - b) / b) * 100) : null);
-  const tien = r.recordsets[1][0] || {};
+  const tien = { ...(r.recordsets[1][0] || {}) };
+  const truTs = { tien_ky: "ky", tien_ky_truoc: "ky_truoc", tien_hom_nay: "hom_nay", tien_hom_qua: "hom_qua", tien_thang: "thang", tien_thang_truoc_cung_ky: "thang_truoc" };
+  const truNgay = {};
+  for (const p of r.recordsets[5] || []) {
+    const ct = docChiTietPhieu(p);
+    const ts = KHOAN_TS_OTO.reduce((t, k) => t + (Number(ct?.[k]) || 0), 0);
+    if (!ts) continue;
+    for (const [f, c] of Object.entries(truTs)) if (p[c]) tien[f] = Number(tien[f] || 0) - ts;
+    if (p.thang) truNgay[p.ngay] = (truNgay[p.ngay] || 0) + ts;
+  }
   const top = r.recordsets[3][0] || null;
   const the = r.recordsets[0][0] || {};
   return {
@@ -412,7 +442,7 @@ async function thongKe(query = {}) {
     pct_cho_thu: pct(the.cho_thu_ky || 0, the.cho_thu_ky_truoc || 0),
     pct_tien: pct(Number(tien.tien_ky), Number(tien.tien_ky_truoc)),
     pct_thang: pct(Number(tien.tien_thang), Number(tien.tien_thang_truoc_cung_ky)),
-    bieu_do: r.recordsets[2].map((x) => ({ ngay: x.ngay, tien: Number(x.tien) })),
+    bieu_do: r.recordsets[2].map((x) => ({ ngay: x.ngay, tien: Number(x.tien) - (truNgay[x.ngay] || 0) })),
     top_khoa: top ? { ten: top.ten, so_luong: top.so_luong, ty_le: top.tong ? Math.round((top.so_luong / top.tong) * 100) : 0 } : null,
     cap_nhat: new Date().toISOString(),
   };
