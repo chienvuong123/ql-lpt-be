@@ -13,6 +13,7 @@ const uploadXml = multer({
   },
 }).array("files", 10);
 
+router.post("/import/xem-truoc", uploadXml, controller.xemTruocImport);
 router.post("/import", uploadXml, controller.importXml);
 router.get("/ky", controller.getKyList);
 router.get("/ky/:maKySh", controller.getKetQuaKy);

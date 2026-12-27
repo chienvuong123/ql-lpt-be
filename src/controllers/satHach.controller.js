@@ -8,7 +8,18 @@ const importXml = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "Vui lòng chọn file XML sát hạch để import!" });
     }
 
-    const result = await service.importXml(files, { ngayThi: req.body.ngay_thi || null });
+    let ngayTheoKy = null;
+    try {
+      ngayTheoKy = req.body.ngay_theo_ky ? JSON.parse(req.body.ngay_theo_ky) : null;
+    } catch {
+      return res.status(400).json({ success: false, message: "Ngày thi không hợp lệ" });
+    }
+    if (ngayTheoKy) {
+      for (const v of Object.values(ngayTheoKy)) {
+        if (v != null && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return res.status(400).json({ success: false, message: "Ngày thi không hợp lệ" });
+      }
+    }
+    const result = await service.importXml(files, { ngayThi: req.body.ngay_thi || null, ngayTheoKy });
     const coLoi = result.files.some((f) => f.loi);
     return responseHelper.success(res, result, coLoi ? "Import xong, có file bị lỗi" : "Import dữ liệu sát hạch thành công!");
   } catch (error) {
@@ -16,9 +27,22 @@ const importXml = async (req, res, next) => {
   }
 };
 
+// Đọc thử file trước khi import: trả ngày thi đề xuất của từng kỳ để người dùng xác nhận / sửa
+const xemTruocImport = async (req, res, next) => {
+  try {
+    const files = req.files || [];
+    if (files.length === 0) {
+      return res.status(400).json({ success: false, message: "Vui lòng chọn file XML sát hạch để import!" });
+    }
+    return responseHelper.success(res, await service.xemTruocImport(files), "OK");
+  } catch (error) {
+    next(error);
+  }
+};
+
 const getKyList = async (req, res, next) => {
   try {
-    const data = await service.getKyList();
+    const data = await service.getKyList(req.query.loai || null);
     return responseHelper.success(res, data, "Lấy danh sách kỳ sát hạch thành công");
   } catch (error) {
     next(error);
@@ -27,7 +51,7 @@ const getKyList = async (req, res, next) => {
 
 const getKetQuaKy = async (req, res, next) => {
   try {
-    const data = await service.getKetQuaKy(req.params.maKySh);
+    const data = await service.getKetQuaKy(req.params.maKySh, req.query.loai || null);
     if (!data) return res.status(404).json({ success: false, message: "Không tìm thấy kỳ sát hạch" });
     return responseHelper.success(res, data, "Lấy kết quả sát hạch thành công");
   } catch (error) {
@@ -38,7 +62,7 @@ const getKetQuaKy = async (req, res, next) => {
 const getThongKeCacKy = async (req, res, next) => {
   try {
     const limit = Math.min(Number(req.query.limit) || 5, 20);
-    const data = await service.getThongKeCacKy(limit, req.query.den_ky || null);
+    const data = await service.getThongKeCacKy(limit, req.query.den_ky || null, req.query.loai || null);
     return responseHelper.success(res, data, "Lấy thống kê các kỳ thành công");
   } catch (error) {
     next(error);
@@ -68,4 +92,4 @@ const getAnh = async (req, res, next) => {
   }
 };
 
-module.exports = { importXml, getKyList, getKetQuaKy, getThongKeCacKy, getLichSu, getAnh };
+module.exports = { importXml, xemTruocImport, getKyList, getKetQuaKy, getThongKeCacKy, getLichSu, getAnh };

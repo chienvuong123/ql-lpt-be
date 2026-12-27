@@ -97,6 +97,7 @@ const upsertKy = async (tx, ky) => {
   req.input("ma_ttsh", sql.NVarChar, ky.ma_ttsh || null);
   req.input("ngay_sh", sql.Date, ky.ngay_sh || null);
   req.input("ngay_sh_du_phong", sql.Date, ky.ngay_sh_du_phong || null);
+  req.input("ngay_sh_chot", sql.Date, ky.ngay_sh_chot || null);
   req.input("gio_sh", sql.NVarChar, ky.gio_sh || null);
   req.input("so_qd", sql.NVarChar, ky.so_qd || null);
   req.input("ngay_qd", sql.Date, ky.ngay_qd || null);
@@ -107,7 +108,7 @@ const upsertKy = async (tx, ky) => {
     WHEN MATCHED THEN UPDATE SET
       ten_ky_sh = COALESCE(@ten_ky_sh, t.ten_ky_sh),
       ma_ttsh = COALESCE(@ma_ttsh, t.ma_ttsh),
-      ngay_sh = COALESCE(@ngay_sh, t.ngay_sh, @ngay_sh_du_phong),
+      ngay_sh = COALESCE(@ngay_sh_chot, @ngay_sh, t.ngay_sh, @ngay_sh_du_phong),
       gio_sh = COALESCE(@gio_sh, t.gio_sh),
       so_qd = COALESCE(@so_qd, t.so_qd),
       ngay_qd = COALESCE(@ngay_qd, t.ngay_qd),
@@ -115,7 +116,7 @@ const upsertKy = async (tx, ky) => {
       updated_at = SYSDATETIME()
     WHEN NOT MATCHED THEN INSERT
       (ma_ky_sh, ten_ky_sh, ma_ttsh, ngay_sh, gio_sh, so_qd, ngay_qd, chu_tich_hdsh)
-      VALUES (@ma_ky_sh, @ten_ky_sh, @ma_ttsh, COALESCE(@ngay_sh, @ngay_sh_du_phong), @gio_sh, @so_qd, @ngay_qd, @chu_tich_hdsh);
+      VALUES (@ma_ky_sh, @ten_ky_sh, @ma_ttsh, COALESCE(@ngay_sh_chot, @ngay_sh, @ngay_sh_du_phong), @gio_sh, @so_qd, @ngay_qd, @chu_tich_hdsh);
   `);
 };
 
@@ -197,10 +198,11 @@ const upsertThiSinh = async (tx, rec, { overwriteBase, parts }) => {
 const getKyList = async () => {
   const pool = await connectSQL();
   const result = await pool.request().query(`
-    SELECT k.*, ISNULL(c.so_thi_sinh, 0) AS so_thi_sinh
+    SELECT k.*, ISNULL(c.so_thi_sinh, 0) AS so_thi_sinh, ISNULL(c.so_moto, 0) AS so_moto, ISNULL(c.so_thi_sinh, 0) - ISNULL(c.so_moto, 0) AS so_oto
     FROM sat_hach_ky k
     LEFT JOIN (
-      SELECT ma_ky_sh, COUNT(*) AS so_thi_sinh FROM sat_hach_thi_sinh GROUP BY ma_ky_sh
+      SELECT ma_ky_sh, COUNT(*) AS so_thi_sinh, SUM(CASE WHEN LTRIM(hang_gplx) LIKE 'A%' THEN 1 ELSE 0 END) AS so_moto
+      FROM sat_hach_thi_sinh GROUP BY ma_ky_sh
     ) c ON c.ma_ky_sh = k.ma_ky_sh
     ORDER BY k.ngay_sh DESC, k.ma_ky_sh DESC
   `);

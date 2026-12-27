@@ -31,11 +31,12 @@ const NOI_DUNG_SH = {
 };
 
 // Điểm đạt mặc định khi file không ghi điểm chuẩn.
-// Riêng đường trường: DIEM_CHUAN trong file là thang điểm (100), điểm đạt là 80.
+// Đường trường (và sa hình mô tô): DIEM_CHUAN trong file là thang điểm (100), điểm đạt là 80.
+// Sa hình ô tô thì file ghi đúng điểm đạt (80).
 const DIEM_DAT_MAC_DINH = { M: 35, H: 80, D: 80 };
 
 const nguongDat = (p, chuan) => {
-  if (p === "D") return chuan != null && chuan < 100 ? chuan : DIEM_DAT_MAC_DINH.D;
+  if (p === "D" || p === "H") return chuan != null && chuan < 100 ? chuan : DIEM_DAT_MAC_DINH[p];
   return chuan ?? DIEM_DAT_MAC_DINH[p] ?? null;
 };
 
@@ -48,8 +49,12 @@ const danhGiaPhan = (p, diem, chuan) => {
   return diem >= nguong ? TRANG_THAI.DAT : TRANG_THAI.TRUOT;
 };
 
+// Hạng mô tô trong file danh sách có hậu tố "m" (Am, A1m) → hiển thị A, A1
+const hienThiHang = (hang) => (hang == null ? hang : String(hang).trim().replace(/^(A\S*?)m$/, "$1"));
+
 // Gắn trạng thái từng phần + kết quả chung cho 1 dòng thí sinh
-const danhGiaThiSinh = (row) => {
+const danhGiaThiSinh = (raw) => {
+  const row = { ...raw, hang_gplx: hienThiHang(raw.hang_gplx) };
   const cauHinh = NOI_DUNG_SH[row.noi_dung_sh];
   // Mô phỏng chỉ tính khi có điểm thật (các kỳ hiện tại file trả -1 cho tất cả)
   const coDiemM = coDiem(row[COT_DIEM.M.diem]);
@@ -192,9 +197,7 @@ const LOAI_FILE_THEO_PHAN = { L: "ly_thuyet", M: "mo_phong", H: "sa_hinh", D: "d
  * danh sách (<SAT_HACH>) hoặc kết quả lý thuyết / sa hình / đường trường (<DULIEU_SATHACH>).
  * File danh sách được ghi trước để thông tin cá nhân lấy từ nguồn chuẩn.
  */
-const importXml = async (files, { ngayThi } = {}) => {
-  await repository.createTableIfNotExists();
-
+const docFiles = async (files) => {
   const parsed = [];
   for (const f of files) {
     const tenFile = Buffer.from(f.originalname, "latin1").toString("utf8");
@@ -205,6 +208,81 @@ const importXml = async (files, { ngayThi } = {}) => {
       parsed.push({ tenFile, error: err.message });
     }
   }
+  return parsed;
+};
+
+// "K26LPTAA130_20261121.xml" → "2026-11-21"
+const ngayTuTenFile = (ten) => {
+  const m = String(ten || "").match(/(?:^|[^\d])(20\d{2})(\d{2})(\d{2})(?!\d)/);
+  if (!m) return null;
+  const d = new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) || d.getUTCDate() !== Number(m[3]) ? null : `${m[1]}-${m[2]}-${m[3]}`;
+};
+
+const ngayIso = (v) => (v ? (v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10)) : null);
+
+/**
+ * Đọc thử các file (không ghi DB) để hỏi lại ngày thi trước khi import.
+ * Ngày đề xuất cho mỗi kỳ: ngày sát hạch trong file danh sách (file tổng) → ngày đã lưu → ngày trong tên file.
+ */
+const xemTruocImport = async (files) => {
+  await repository.createTableIfNotExists();
+  const parsed = await docFiles(files);
+  const kyMap = new Map();
+  const loi = [];
+  for (const file of parsed) {
+    if (file.error) {
+      loi.push({ ten_file: file.tenFile, loi: file.error });
+      continue;
+    }
+    const isDanhSach = file.type === Parser.FILE_TYPE.DANH_SACH;
+    const loai = isDanhSach ? ["danh_sach"] : file.parts.map((p) => LOAI_FILE_THEO_PHAN[p]);
+    const theoKy = new Map();
+    for (const r of file.records) {
+      if (!theoKy.has(r.ma_ky_sh)) theoKy.set(r.ma_ky_sh, []);
+      theoKy.get(r.ma_ky_sh).push(r);
+    }
+    for (const [maKy, recs] of theoKy) {
+      if (!kyMap.has(maKy)) kyMap.set(maKy, { ma_ky_sh: maKy, ten_ky_sh: null, ngay_file_tong: null, ngay_ten_file: null, files: [], ma_dk: new Set(), moto: new Set() });
+      const k = kyMap.get(maKy);
+      if (maKy === file.ky?.ma_ky_sh) {
+        k.ten_ky_sh = k.ten_ky_sh || file.ky.ten_ky_sh || null;
+        if (isDanhSach && file.ky.ngay_sh) k.ngay_file_tong = file.ky.ngay_sh;
+      }
+      k.ngay_ten_file = k.ngay_ten_file || ngayTuTenFile(file.tenFile);
+      k.files.push({ ten_file: file.tenFile, loai, so_thi_sinh: recs.length });
+      for (const r of recs) {
+        k.ma_dk.add(r.ma_dk);
+        if (laMoto(r.hang_gplx)) k.moto.add(r.ma_dk);
+      }
+    }
+  }
+
+  const ky = [];
+  for (const k of kyMap.values()) {
+    const daCo = await repository.getKy(k.ma_ky_sh);
+    const ngayDaLuu = ngayIso(daCo?.ngay_sh);
+    ky.push({
+      ma_ky_sh: k.ma_ky_sh,
+      ten_ky_sh: k.ten_ky_sh || daCo?.ten_ky_sh || null,
+      da_co: !!daCo,
+      ngay_file_tong: k.ngay_file_tong,
+      ngay_da_luu: ngayDaLuu,
+      ngay_ten_file: k.ngay_ten_file,
+      ngay_de_xuat: k.ngay_file_tong || ngayDaLuu || k.ngay_ten_file || null,
+      nguon_ngay: k.ngay_file_tong ? "file_tong" : ngayDaLuu ? "da_luu" : k.ngay_ten_file ? "ten_file" : null,
+      so_thi_sinh: k.ma_dk.size,
+      so_moto: k.moto.size,
+      files: k.files,
+    });
+  }
+  return { ky, loi };
+};
+
+const importXml = async (files, { ngayThi, ngayTheoKy } = {}) => {
+  await repository.createTableIfNotExists();
+
+  const parsed = await docFiles(files);
   parsed.sort((a, b) => (a.type === Parser.FILE_TYPE.DANH_SACH ? -1 : 0) - (b.type === Parser.FILE_TYPE.DANH_SACH ? -1 : 0));
 
   const pool = await connectSQL();
@@ -234,6 +312,8 @@ const importXml = async (files, { ngayThi } = {}) => {
           ma_ky_sh: maKy,
           // ngày thi chọn trên giao diện chỉ dùng khi kỳ chưa có ngày (chưa import file danh sách)
           ngay_sh_du_phong: ngayThi || null,
+          // ngày người dùng đã xác nhận ở bước hỏi lại → ghi đè ngày của kỳ
+          ngay_sh_chot: ngayTheoKy?.[maKy] || null,
         });
         for (const l of loai) await repository.markFileImported(tx, maKy, l, file.tenFile);
         kySet.add(maKy);
@@ -257,32 +337,39 @@ const importXml = async (files, { ngayThi } = {}) => {
   return { files: ketQuaFile, ma_ky_sh: [...kySet] };
 };
 
-const getKyList = async () => {
+// Mô tô: hạng A, A1, A2...; còn lại (B, B.01, B1, B2, C, C1, D...) là ô tô
+const laMoto = (hang) => /^\s*A/i.test(String(hang || ""));
+const theoLoai = (loai) => (r) => (loai === "moto" ? laMoto(r.hang_gplx) : loai === "oto" ? !laMoto(r.hang_gplx) : true);
+
+// loai: "oto" | "moto" -> chỉ các kỳ có thí sinh loại đó, so_thi_sinh đếm theo loại
+const getKyList = async (loai = null) => {
   await repository.createTableIfNotExists();
-  return repository.getKyList();
+  const ds = await repository.getKyList();
+  if (loai !== "oto" && loai !== "moto") return ds;
+  return ds.filter((k) => k[`so_${loai}`] > 0).map((k) => ({ ...k, so_thi_sinh: k[`so_${loai}`] }));
 };
 
-const getKetQuaKy = async (maKySh) => {
+const getKetQuaKy = async (maKySh, loai = null) => {
   await repository.createTableIfNotExists();
   const ky = await repository.getKy(maKySh);
   if (!ky) return null;
   const lichSuTheoCmt = nhomTheoCmt((await repository.getLichSuTruocKy(maKySh)).map(danhGiaThiSinh));
   const rows = (await repository.getThiSinhByKy([maKySh]))
     .map(danhGiaThiSinh)
-    .map((r) => ganBaoLuu(r, ky.ngay_sh, lichSuTheoCmt));
+    .map((r) => ganBaoLuu(r, ky.ngay_sh, lichSuTheoCmt))
+    .filter(theoLoai(loai));
   return { ky, rows, thong_ke: thongKe(rows) };
 };
 
 // Tỷ lệ đạt từng phần thi qua các kỳ gần nhất (biểu đồ)
-const getThongKeCacKy = async (limit = 5, denKy = null) => {
-  await repository.createTableIfNotExists();
-  let kyList = await repository.getKyList();
+const getThongKeCacKy = async (limit = 5, denKy = null, loai = null) => {
+  let kyList = await getKyList(loai);
   if (denKy) {
     const idx = kyList.findIndex((k) => k.ma_ky_sh === denKy);
     if (idx >= 0) kyList = kyList.slice(idx);
   }
   kyList = kyList.slice(0, limit);
-  const rows = (await repository.getThiSinhByKy(kyList.map((k) => k.ma_ky_sh))).map(danhGiaThiSinh);
+  const rows = (await repository.getThiSinhByKy(kyList.map((k) => k.ma_ky_sh))).map(danhGiaThiSinh).filter(theoLoai(loai));
   return kyList
     .map((k) => {
       const tk = thongKe(rows.filter((r) => r.ma_ky_sh === k.ma_ky_sh));
@@ -325,6 +412,7 @@ module.exports = {
   danhGiaThiSinh,
   thongKe,
   importXml,
+  xemTruocImport,
   getKyList,
   getKetQuaKy,
   getThongKeCacKy,
