@@ -200,7 +200,10 @@ module.exports = {
   mauDon: async (req, res, next) => {
     try {
       const [hs, cfg] = await Promise.all([service.getDetail(req.params.id), service.getCauHinh()]);
-      const { buffer, fileName } = await mauDon.taoMauDon(req.params.mau, hs, cfg, { ngay: req.query.ngay });
+      // ?file=<tên file> -> biểu mẫu trong thư mục đã chọn của luồng; không có -> mẫu dựng sẵn
+      const { buffer, fileName } = req.query.file
+        ? await mauDon.taoMauDonFile(String(req.query.file), hs, cfg, { ngay: req.query.ngay })
+        : await mauDon.taoMauDon(req.params.mau, hs, cfg, { ngay: req.query.ngay });
       res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
       res.setHeader(
         "Content-Disposition",
@@ -212,21 +215,21 @@ module.exports = {
       next(err);
     }
   },
-  // Biểu mẫu nào trong thư mục biểu mẫu đã được sửa khác bản gốc
+  // Biểu mẫu dựng sẵn nào đã được sửa khác bản gốc
   mauDaSua: wrap(() => mauDon.mauDaSua(), "Lấy trạng thái biểu mẫu thành công"),
-  // Cài đặt đường dẫn biểu mẫu (thư mục / từng file trên máy chủ) — chỉ admin
-  caiDatMau: wrap((req) => {
+  // Bộ biểu mẫu theo thư mục: danh sách của luồng (?luong=moto|oto) hoặc của 1 hồ sơ (?ho_so=id)
+  dsBieuMau: wrap(async (req) => {
+    if (req.query.ho_so) return mauDon.dsBieuMauCho(await service.getDetail(req.query.ho_so));
+    return mauDon.dsBieuMau(String(req.query.luong || ""));
+  }, "Lấy danh sách biểu mẫu thành công"),
+  taiLenThuMucMau: wrap((req) => {
     canAdmin(req, "cài đặt biểu mẫu");
-    return mauDon.layCaiDatMau();
-  }, "Lấy cài đặt biểu mẫu thành công"),
-  quetThuMucMau: wrap((req) => {
+    return mauDon.taiLenThuMuc(req.body);
+  }, "Đã tải thư mục biểu mẫu lên"),
+  boThuMucMau: wrap((req) => {
     canAdmin(req, "cài đặt biểu mẫu");
-    return { ds_file: mauDon.quetThuMuc(req.body?.thu_muc) };
-  }, "Đã quét thư mục"),
-  luuCaiDatMau: wrap((req) => {
-    canAdmin(req, "cài đặt biểu mẫu");
-    return mauDon.luuCaiDatMau(req.body);
-  }, "Đã lưu cài đặt biểu mẫu"),
+    return mauDon.boThuMuc(String(req.query.luong || ""));
+  }, "Đã bỏ thư mục biểu mẫu, dùng lại mẫu mặc định"),
   importExcel: async (req, res, next) => {
     try {
       if (!req.file) return res.status(400).json({ success: false, message: "Vui lòng chọn file Excel" });

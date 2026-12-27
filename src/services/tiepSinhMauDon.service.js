@@ -48,58 +48,51 @@ function chuanBiThuMucMau() {
     console.warn("[BieuMau] Không tạo được thư mục biểu mẫu:", BIEU_MAU_DIR, e.message);
   }
 }
-// ─── Cài đặt đường dẫn biểu mẫu (màn In hồ sơ -> nút cài đặt, chỉ admin) ─────────────────
-// Lưu ở tiep_sinh_cau_hinh, khoá "bieu_mau": { thu_muc, file: { <mã mẫu>: tên file trong thư mục hoặc đường dẫn đầy đủ } }
-// Thứ tự lấy file: file chọn riêng -> thư mục đã cài (cùng tên file mẫu) -> thư mục bieu-mau mặc định -> mẫu gốc trong mã nguồn.
+// ─── Bộ biểu mẫu theo luồng (màn In hồ sơ -> nút cài đặt, chỉ admin) ─────────────────
+// Chọn (tải lên) 1 thư mục cho luồng Mô-tô / Ô-tô: mọi file Word trong đó là 1 biểu mẫu in của luồng,
+// tên file có "hạng ..." -> chỉ in cho HV hạng đó; phần mềm tự điền vào chỗ chấm sau các nhãn quen thuộc.
+// Chưa chọn thư mục -> bộ mẫu dựng sẵn (mô tô) như cũ. Lưu ở tiep_sinh_cau_hinh, khoá "bieu_mau": { moto: {...}, oto: {...} }
 const mssql = require("mssql");
 const connectSQL = require("../configs/sql");
 const CFG_TABLE = "tiep_sinh_cau_hinh";
 const CFG_KHOA = "bieu_mau";
-const TEN_MAU = {
-  phieu_xac_nhan_a1: "Phiếu xác nhận học viên - hạng A1",
-  phieu_xac_nhan_a: "Phiếu xác nhận học viên - hạng A",
-  don_de_nghi: "Đơn đề nghị học lái xe",
-  tu_hoc_a1: "Đơn đăng ký tự học lý thuyết - hạng A1",
-  tu_hoc_a: "Đơn đăng ký tự học lý thuyết - hạng A",
-  hop_dong_a1: "Hợp đồng đào tạo - hạng A1",
-  hop_dong_a: "Hợp đồng đào tạo - hạng A",
-};
+const LUONG = ["moto", "oto"];
 const loiMau = (msg) => Object.assign(new Error(msg), { status: 400, statusCode: 400 });
+const laDocx = (f) => /\.docx$/i.test(f) && !path.basename(f).startsWith("~$");
+const laHangOto = (hang) => ["B", "B1", "B2", "C", "C1"].includes(String(hang || "").toUpperCase());
+const luongCua = (hs) => (laHangOto(hs?.hang) ? "oto" : "moto");
+const kiemLuong = (l) => {
+  if (!LUONG.includes(l)) throw loiMau("Luồng không hợp lệ (moto / oto)");
+  return l;
+};
 
 async function docCauHinhMau() {
   try {
     const pool = await connectSQL();
     const r = await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).query(`SELECT gia_tri FROM ${CFG_TABLE} WHERE khoa = @k`);
     const v = JSON.parse(r.recordset[0]?.gia_tri || "{}");
-    return { thu_muc: typeof v.thu_muc === "string" ? v.thu_muc : "", file: v.file && typeof v.file === "object" ? v.file : {} };
+    return Object.fromEntries(LUONG.map((l) => [l, v[l]?.thu_muc ? { thu_muc: String(v[l].thu_muc), ten: String(v[l].ten || "") } : null]));
   } catch {
-    return { thu_muc: "", file: {} };
+    return { moto: null, oto: null };
   }
 }
-const laDocx = (f) => /\.docx$/i.test(f) && !path.basename(f).startsWith("~$");
-/** Các đường dẫn thử lần lượt cho 1 mẫu (theo cấu hình) */
-function ungVien(cfg, ma) {
-  const file = MAU_DON[ma].file;
-  const ds = [];
-  const rieng = String(cfg.file?.[ma] || "").trim();
-  if (rieng) ds.push({ p: path.isAbsolute(rieng) ? rieng : path.join(cfg.thu_muc || BIEU_MAU_DIR, rieng), nguon: "rieng" });
-  if (cfg.thu_muc) ds.push({ p: path.join(cfg.thu_muc, file), nguon: "thu_muc" });
-  ds.push({ p: path.join(BIEU_MAU_DIR, file), nguon: "mac_dinh" });
-  return ds;
+async function ghiCauHinhMau(cfg) {
+  const pool = await connectSQL();
+  await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).input("v", mssql.NVarChar(mssql.MAX), JSON.stringify(cfg))
+    .query(`MERGE ${CFG_TABLE} AS t USING (SELECT @k AS khoa) AS s ON t.khoa = s.khoa
+      WHEN MATCHED THEN UPDATE SET gia_tri = @v, updated_at = GETDATE()
+      WHEN NOT MATCHED THEN INSERT (khoa, gia_tri) VALUES (@k, @v);`);
 }
-/** File mẫu đang dùng (đọc lại mỗi lần in -> sửa file xong có hiệu lực ngay) */
-async function timFileMau(ma, cfg) {
-  const c = cfg || (await docCauHinhMau());
-  for (const u of ungVien(c, ma)) {
-    try {
-      const buf = fs.readFileSync(u.p);
-      if (buf.length) return { buf, duong_dan: u.p, nguon: u.nguon };
-    } catch {
-      /* thử đường dẫn tiếp theo */
-    }
+
+/** Mẫu dựng sẵn: bản cùng tên trong thư mục bieu-mau (nếu có), không thì mẫu gốc trong mã nguồn */
+function timFileMau(ma) {
+  try {
+    const buf = fs.readFileSync(path.join(BIEU_MAU_DIR, MAU_DON[ma].file));
+    if (buf.length) return buf;
+  } catch {
+    /* mẫu gốc */
   }
-  const goc = path.join(TEMPLATE_DIR, MAU_DON[ma].file);
-  return { buf: fs.readFileSync(goc), duong_dan: goc, nguon: "goc" };
+  return fs.readFileSync(path.join(TEMPLATE_DIR, MAU_DON[ma].file));
 }
 const khacGoc = (buf, ma) => {
   try {
@@ -108,60 +101,83 @@ const khacGoc = (buf, ma) => {
     return false;
   }
 };
-/** Mẫu đang dùng khác bản gốc (FE: Đơn đề nghị đã đổi -> xem / in đúng file Word thay vì bản HTML dựng sẵn) */
+/** Mẫu dựng sẵn đã sửa khác bản gốc (FE: Đơn đề nghị đã sửa -> in đúng file Word thay vì bản HTML) */
 async function mauDaSua() {
-  const cfg = await docCauHinhMau();
-  const kq = {};
-  for (const ma of Object.keys(MAU_DON)) kq[ma] = khacGoc((await timFileMau(ma, cfg)).buf, ma);
-  return kq;
+  return Object.fromEntries(Object.keys(MAU_DON).map((ma) => [ma, khacGoc(timFileMau(ma), ma)]));
 }
-function quetThuMuc(thuMuc) {
-  const tm = String(thuMuc || "").trim();
-  if (!tm) return [];
-  if (!path.isAbsolute(tm)) throw loiMau("Đường dẫn thư mục phải là đường dẫn đầy đủ, vd C:\\Users\\Admin\\Desktop\\Biểu mẫu");
-  let ds;
+
+/** Hạng áp dụng theo tên file: "... hạng B số tự động" / "hạng B số sàn" / "hạng C1" ...; không ghi hạng -> mọi HV */
+function hangCuaFile(ten) {
+  const m = String(ten).replace(/\.docx$/i, "").match(/hạng\s+(.+)$/i);
+  if (!m) return null;
+  const t = m[1];
+  if (/tự động|B01/i.test(t)) return { nhan: "B số tự động", kieu: "tu_dong" };
+  if (/số sàn|cơ khí/i.test(t)) return { nhan: "B số sàn", kieu: "so_san" };
+  const ds = t.toUpperCase().match(/(?<![A-Z0-9])(A1|A|B1|B2|B|C1|C|D1|D2|D|BE|C1E|CE|DE)(?![A-Z0-9])/g) || [];
+  return ds.length ? { nhan: ds.join(", "), kieu: "ds", ds } : null;
+}
+function hopHang(info, hs) {
+  if (!info) return true;
+  const h = String(hs.hang || "").toUpperCase();
+  const lh = String(hs.loai_hinh || "");
+  if (info.kieu === "tu_dong") return h === "B1" || /số tự động/i.test(lh);
+  if (info.kieu === "so_san") return h === "B2" || /số sàn/i.test(lh);
+  return info.ds.some((x) => x === h || (x === "B" && ["B1", "B2"].includes(h)) || (x === "A" && h === "A"));
+}
+const tenHienThi = (f) => String(f).replace(/\.docx$/i, "").replace(/^\s*\d+\s*[.\-_)]\s*/, "").trim();
+
+/** Biểu mẫu của luồng (thư mục đã chọn); không có thư mục -> { co_thu_muc: false } */
+async function dsBieuMau(luong, cfg) {
+  kiemLuong(luong);
+  const c = (cfg || (await docCauHinhMau()))[luong];
+  if (!c) return { luong, co_thu_muc: false, mau: [] };
+  let files = [];
   try {
-    ds = fs.readdirSync(tm, { withFileTypes: true });
+    files = fs.readdirSync(c.thu_muc, { withFileTypes: true }).filter((d) => d.isFile() && laDocx(d.name)).map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b, "vi", { numeric: true }));
   } catch {
-    throw loiMau(`Máy chủ không mở được thư mục: ${tm}`);
+    return { luong, co_thu_muc: true, ten_thu_muc: c.ten, loi: "Không đọc được thư mục biểu mẫu trên máy chủ, hãy chọn lại thư mục", mau: [] };
   }
-  return ds.filter((d) => d.isFile() && laDocx(d.name)).map((d) => d.name).sort((a, b) => a.localeCompare(b, "vi"));
+  return {
+    luong, co_thu_muc: true, ten_thu_muc: c.ten,
+    mau: files.map((f) => ({ file: f, ten: tenHienThi(f), chi_hang: hangCuaFile(f)?.nhan || null })),
+  };
 }
-/** Màn cài đặt: cấu hình + file đang dùng của từng mẫu */
-async function layCaiDatMau() {
+/** Biểu mẫu in cho 1 hồ sơ: theo luồng của HV, bỏ mẫu không đúng hạng */
+async function dsBieuMauCho(hs) {
+  const ds = await dsBieuMau(luongCua(hs));
+  return { ...ds, mau: ds.mau.map((m) => ({ ...m, hop: hopHang(hangCuaFile(m.file), hs) })) };
+}
+
+/** Tải thư mục lên cho 1 luồng (thay bản cũ): body { luong, ten_thu_muc, files: [{ ten, data (base64) }] } */
+async function taiLenThuMuc(body = {}) {
+  const luong = kiemLuong(body.luong);
+  const sach = (x) => String(x || "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").replace(/^\.+/, "").trim().slice(0, 150);
+  const files = (Array.isArray(body.files) ? body.files : []).filter((f) => laDocx(sach(f?.ten)));
+  if (!files.length) throw loiMau("Thư mục không có file Word (.docx)");
+  if (files.length > 60) throw loiMau("Thư mục có quá nhiều file Word (tối đa 60)");
+  const bufs = files.map((f) => ({ ten: sach(f.ten), buf: Buffer.from(String(f.data || ""), "base64") }));
+  for (const f of bufs) {
+    if (f.buf.length < 4 || f.buf[0] !== 0x50 || f.buf[1] !== 0x4b) throw loiMau(`File không phải Word .docx hợp lệ: ${f.ten}`);
+    if (f.buf.length > 5 * 1024 * 1024) throw loiMau(`File quá lớn (tối đa 5MB): ${f.ten}`);
+  }
+  const dir = path.join(BIEU_MAU_DIR, "tai-len", luong);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of bufs) fs.writeFileSync(path.join(dir, f.ten), f.buf);
   const cfg = await docCauHinhMau();
-  let dsFile = [];
-  let loiThuMuc = null;
-  try {
-    dsFile = quetThuMuc(cfg.thu_muc);
-  } catch (e) {
-    loiThuMuc = e.message;
-  }
-  const mau = [];
-  for (const [ma, { file }] of Object.entries(MAU_DON)) {
-    const f = await timFileMau(ma, cfg);
-    mau.push({ ma, ten: TEN_MAU[ma] || ma, file_goc: file, chon: cfg.file?.[ma] || "", duong_dan: f.duong_dan, nguon: f.nguon, khac_goc: khacGoc(f.buf, ma) });
-  }
-  return { thu_muc: cfg.thu_muc, thu_muc_mac_dinh: BIEU_MAU_DIR, ds_file: dsFile, loi_thu_muc: loiThuMuc, mau };
+  cfg[luong] = { thu_muc: dir, ten: sach(body.ten_thu_muc) || luong };
+  await ghiCauHinhMau(cfg);
+  return dsBieuMau(luong, cfg);
 }
-async function luuCaiDatMau(body = {}) {
-  const thuMuc = String(body.thu_muc || "").trim();
-  if (thuMuc) quetThuMuc(thuMuc); // kiểm tra mở được
-  const file = {};
-  for (const [ma, v] of Object.entries(body.file || {})) {
-    const f = String(v || "").trim();
-    if (!MAU_DON[ma] || !f) continue;
-    if (!laDocx(f)) throw loiMau(`${TEN_MAU[ma] || ma}: chỉ chọn file Word .docx`);
-    const p = path.isAbsolute(f) ? f : path.join(thuMuc || BIEU_MAU_DIR, f);
-    if (!fs.existsSync(p)) throw loiMau(`${TEN_MAU[ma] || ma}: không tìm thấy file ${p}`);
-    file[ma] = f;
-  }
-  const pool = await connectSQL();
-  await pool.request().input("k", mssql.VarChar(100), CFG_KHOA).input("v", mssql.NVarChar(mssql.MAX), JSON.stringify({ thu_muc: thuMuc, file }))
-    .query(`MERGE ${CFG_TABLE} AS t USING (SELECT @k AS khoa) AS s ON t.khoa = s.khoa
-      WHEN MATCHED THEN UPDATE SET gia_tri = @v, updated_at = GETDATE()
-      WHEN NOT MATCHED THEN INSERT (khoa, gia_tri) VALUES (@k, @v);`);
-  return layCaiDatMau();
+/** Bỏ thư mục của luồng -> in bộ mẫu dựng sẵn */
+async function boThuMuc(luong) {
+  kiemLuong(luong);
+  const cfg = await docCauHinhMau();
+  cfg[luong] = null;
+  await ghiCauHinhMau(cfg);
+  fs.rmSync(path.join(BIEU_MAU_DIR, "tai-len", luong), { recursive: true, force: true });
+  return dsBieuMau(luong, cfg);
 }
 
 // Bộ hồ sơ in cho học viên (theo thứ tự in): mỗi hạng A / A1 có mẫu riêng
@@ -557,7 +573,7 @@ async function taoMauDon(mauReq, hs, cauHinh = {}, { ngay } = {}) {
     err.status = 400;
     throw err;
   }
-  const { buf } = await timFileMau(mau);
+  const buf = timFileMau(mau);
   const zip = await JSZip.loadAsync(buf);
   let xml = await zip.file("word/document.xml").async("string");
   for (const [prefix, segs, all] of buildSegments(mau, hs, cauHinh, ngay)) {
@@ -580,6 +596,163 @@ async function taoMauDon(mauReq, hs, cauHinh = {}, { ngay } = {}) {
   return { buffer: out, fileName: `${cfg.ten} - ${safeName} - ${hs.ma_ho_so || ""}.docx` };
 }
 
+// ─── Tự điền biểu mẫu bất kỳ (bộ mẫu theo thư mục) ─────────────────────────────
+// Mỗi dãy chấm (..... / ……) là 1 chỗ điền; nhãn ngay trước nó ("Họ và tên:", "Số CCCD:", "Cấp ngày:"...) quyết định dữ liệu.
+// Nhãn lạ hoặc HV chưa có dữ liệu -> giữ nguyên dãy chấm. Ô chọn Wingdings được tích theo chữ đứng sau ô.
+const RE_CHAM = /(?:[.…]{3,}|…+)(?:[\s/]*(?:[.…]{2,}|…+))*/g;
+const chuanNhan = (s) => String(s).toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[\s:;,.–-]+$/g, "").replace(/\s+/g, " ").trim();
+const hangHoc = (hs) => ({ B1: "B", B2: "B" })[String(hs.hang || "").toUpperCase()] || hs.hang || "";
+
+/** Giá trị cho 1 nhãn; ctx.chu_de = "cccd" | "gplx" (nhãn "Cấp ngày", "hạng", "Do" phụ thuộc đang nói về giấy tờ nào) */
+function giaTriNhan(nhanGoc, hs, ctx) {
+  const n = chuanNhan(nhanGoc);
+  const set = (cd, v) => { ctx.chu_de = cd; return v; };
+  if (/mã hồ sơ$/.test(n)) return hs.ma_ho_so;
+  if (/(cấp ngày|ngày cấp)$/.test(n)) return ctx.chu_de === "gplx" ? fmtDate(hs.gplx_ngay_cap) : fmtDate(hs.ngay_cap_cccd);
+  if (/(nơi cấp|^do)$/.test(n)) return ctx.chu_de === "gplx" ? "" : hs.noi_cap || "Cục Cảnh sát QLHC về TTXH";
+  if (/(họ và tên( học viên)?|họ tên|tôi là|tôi tên là|ông\/bà|học viên)$/.test(n) && !/lớp/.test(n)) return String(hs.ho_ten || "").toUpperCase();
+  if (/(năm sinh|ngày sinh|sinh ngày)$/.test(n)) return fmtDate(hs.ngay_sinh);
+  if (/(địa chỉ( thường trú)?|nơi cư trú|hộ khẩu thường trú|nơi ở( hiện nay)?|thường trú)$/.test(n)) return hs.dia_chi;
+  if (/hạng gplx$/.test(n)) return set("gplx", hs.gplx_hang);
+  if (/(gplx|giấy phép lái xe)( số)?$/.test(n)) return set("gplx", hs.gplx_so);
+  if (/(cccd|căn cước|định danh|cmnd|chứng minh)[^,]*$/.test(n) && !/ngày/.test(n.split(/cccd|căn cước|định danh|cmnd/).pop())) return set("cccd", hs.cccd);
+  if (/(học|đăng ký|đề nghị)[^,]*hạng$/.test(n)) return hangHoc(hs);
+  if (/hạng$/.test(n) && ctx.chu_de === "gplx") return hs.gplx_hang;
+  if (/(điện thoại( liên hệ)?|sđt|đt)$/.test(n)) return hs.dien_thoai;
+  if (/(khóa|khoá) học$/.test(n)) return hs.khoa_hoc;
+  if (/(^|\s)(khóa|khoá)$/.test(n)) return hs.lop_vao_khoa?.khoa || "";
+  if (/học phí$/.test(n)) return ctx.tien ? "__TIEN__" : "";
+  if (/bằng chữ$/.test(n)) return ctx.tien ? "__CHU__" : "";
+  return "";
+}
+
+/** Điền 1 đoạn văn có dãy chấm; null = không đổi */
+function dienDoan(t, hs, ctx) {
+  const nl = ctx.ngayLam;
+  // dòng ngày làm đơn: "Hải Phòng, ngày ...... tháng ...... năm 20...."
+  const mNgay = t.match(/^(\s*)([^,.…]{2,40}),\s*ngày[\s.…]*tháng[\s.…]*năm[\s.…\d]*$/);
+  if (mNgay && /[.…]/.test(t)) return nl ? [{ t: `${mNgay[1]}${mNgay[2].trim()}, ngày ${nl.d} tháng ${nl.m} năm ${nl.y}` }] : null;
+  // "Ông/Bà Sinh ngày …… tháng ….. năm"
+  const mSinh = t.match(/^(.*?)\s*Sinh ngày[\s.…]*tháng[\s.…]*năm[\s.…]*$/i);
+  if (mSinh && /[.…]/.test(t)) {
+    const truoc = mSinh[1].replace(/[\s:]+$/, "");
+    const ten = truoc && !RE_CHAM.test(truoc) ? giaTriNhan(truoc, hs, ctx) : "";
+    RE_CHAM.lastIndex = 0;
+    const ns = String(hs.ngay_sinh || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!ten && !ns) return null;
+    return [
+      ...(truoc ? [{ t: `${truoc}: ` }, { t: ten || "", b: true }, { t: "        " }] : []),
+      { t: "Sinh ngày " }, { t: ns ? ns[3] : "……", b: !!ns }, { t: " tháng " }, { t: ns ? ns[2] : "……", b: !!ns },
+      { t: " năm " }, { t: ns ? ns[1] : "……", b: !!ns },
+    ];
+  }
+  // "Số CCCD Cấp ngày………… tại"
+  if (/^Số\s*CCCD\s*:?\s*Cấp ngày[\s.…]*tại[\s.…:]*$/i.test(t)) {
+    ctx.chu_de = "cccd";
+    return [
+      { t: "Số CCCD: " }, { t: hs.cccd || "……………………", b: !!hs.cccd },
+      { t: "        Cấp ngày: " }, { t: fmtDate(hs.ngay_cap_cccd) || "……………", b: !!hs.ngay_cap_cccd },
+      { t: "        tại: " }, { t: hs.noi_cap || "Cục Cảnh sát QLHC về TTXH", b: true },
+    ];
+  }
+  const segs = [];
+  let i = 0;
+  let doi = false;
+  for (const m of t.matchAll(RE_CHAM)) {
+    let nhan = t.slice(i, m.index);
+    const sau = t.slice(m.index + m[0].length);
+    let v = giaTriNhan(nhan, hs, ctx);
+    if (v === "__TIEN__") v = /^\s*đồng/i.test(sau) ? Number(ctx.tien).toLocaleString("vi-VN") : fmtTien(ctx.tien);
+    else if (v === "__CHU__") v = /^\s*đồng/i.test(sau) ? docSoTien(ctx.tien).replace(/\s*đồng$/, "") : docSoTien(ctx.tien);
+    if (v) {
+      if (segs.at(-1)?.b) nhan = nhan.replace(/^[ \t]*/, "    "); // cách giá trị vừa điền với nhãn sau
+      segs.push({ t: /\s$/.test(nhan) || !nhan ? nhan : `${nhan} ` }, { t: String(v), b: true });
+      doi = true;
+    } else segs.push({ t: nhan + m[0] });
+    i = m.index + m[0].length;
+  }
+  if (!doi) return null;
+  let cuoi = t.slice(i);
+  if (cuoi && /^\S/.test(cuoi) && !/^[.,;)/]/.test(cuoi) && segs.at(-1)?.b) cuoi = ` ${cuoi}`;
+  segs.push({ t: cuoi });
+  return segs;
+}
+
+/** Ô chọn Wingdings trong đoạn: chữ đứng sau mỗi ô */
+function chuSauO(p) {
+  const runs = p.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || [];
+  const ds = [];
+  for (const r of runs) {
+    const tt = (r.match(/<w:t(?:\s[^>]*)?>[^<]*<\/w:t>/g) || []).map((x) => x.replace(/<[^>]+>/g, "")).join("");
+    if (/Wingdings/.test(r) && /^[oþ]$/.test(tt)) ds.push("");
+    else if (ds.length) ds[ds.length - 1] += tt;
+  }
+  return ds;
+}
+/** Chọn ô cần tích theo dữ liệu HV (khám sức khoẻ, hạng / loại xe đăng ký) */
+function oCanTich(p, hs) {
+  const ds = chuSauO(p);
+  if (!ds.length) return -1;
+  const ks = String(hs.kham_suc_khoe || "");
+  const lh = String(hs.loai_hinh || "");
+  const h = String(hs.hang || "").toUpperCase();
+  const tests = [];
+  if (/tự khám/i.test(ks)) tests.push(/tự khám/i);
+  if (/trung tâm/i.test(ks)) tests.push(/trung tâm/i);
+  if (h === "B1" || /số tự động/i.test(lh)) tests.push(/tự động|B01/i);
+  else if (h === "B2" || /số sàn/i.test(lh)) tests.push(/cơ khí|số sàn|\(B\)/i);
+  else if (/côn tay/i.test(lh)) tests.push(/côn tay/i);
+  else if (/tay ga/i.test(lh)) tests.push(/tay ga/i);
+  else if (h) tests.push(new RegExp(`(^|[^A-Z0-9])${h}([^A-Z0-9]|$)`));
+  for (const re of tests) {
+    const idx = ds.findIndex((x) => re.test(x));
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+
+/** In 1 file Word trong thư mục biểu mẫu của luồng HV, tự điền thông tin */
+async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
+  const ds = await dsBieuMau(luongCua(hs));
+  const m = ds.mau.find((x) => x.file === tenFile);
+  if (!m) throw loiMau("Không tìm thấy biểu mẫu trong thư mục đã chọn");
+  const cfg = await docCauHinhMau();
+  const buf = fs.readFileSync(path.join(cfg[ds.luong].thu_muc, m.file));
+  const zip = await JSZip.loadAsync(buf);
+  let xml = await zip.file("word/document.xml").async("string");
+  const ctx = { chu_de: "cccd", ngayLam: docNgayLamDon(ngay, hs), tien: hocPhi(hs, cauHinh) || null };
+  let benA = false;
+  xml = xml.replace(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g, (p) => {
+    if (/<w:txbxContent/.test(p)) return p;
+    const t = textOf(p);
+    if (/^\s*BÊN A\b/.test(t)) benA = true;
+    if (/^\s*BÊN B\b/.test(t)) benA = false;
+    if (benA) return p;
+    if (/Wingdings/.test(p)) {
+      const idx = oCanTich(p, hs);
+      return idx >= 0 ? tichO(idx)(p) : p;
+    }
+    if (/[.…]/.test(t)) {
+      const segs = dienDoan(t, hs, ctx);
+      return segs ? rewriteParagraph(p, segs) : p;
+    }
+    // nhãn trống cuối dòng, không có chấm: "Hộ khẩu thường trú:" / "Điện thoại liên hệ:"
+    if (/:\s*$/.test(t) && t.trim().length < 40) {
+      const v = giaTriNhan(t, hs, ctx);
+      if (v && !String(v).startsWith("__")) return rewriteParagraph(p, [{ t: `${t.replace(/\s+$/, "")} ` }, { t: String(v), b: true }]);
+    }
+    return p;
+  });
+  xml = oVuongUnicode(xml);
+  if (xml.includes("(Ký ghi ")) xml = themTenDuoiChuKy(xml, hs.ho_ten);
+  if (/đề nghị|de nghi/i.test(m.file)) xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
+  zip.file("word/document.xml", xml);
+  const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  const safe = String(hs.ho_ten || "hoc-vien").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D")
+    .replace(/[^a-zA-Z0-9 ]/g, "").trim().replace(/\s+/g, "_");
+  return { buffer: out, fileName: `${m.ten} - ${safe} - ${hs.ma_ho_so || ""}.docx` };
+}
+
 /** Bộ hồ sơ in theo hạng: phiếu xác nhận, đơn đề nghị, đơn tự học, hợp đồng */
 function mauTheoHang(hang) {
   return MAU_CHUNG.map((m) => resolveMau(m, hang));
@@ -587,4 +760,7 @@ function mauTheoHang(hang) {
 
 chuanBiThuMucMau();
 
-module.exports = { MAU_DON, MAU_CHUNG, taoMauDon, mauTheoHang, docSoTien, mauDaSua, layCaiDatMau, luuCaiDatMau, quetThuMuc, BIEU_MAU_DIR };
+module.exports = {
+  MAU_DON, MAU_CHUNG, taoMauDon, mauTheoHang, docSoTien, mauDaSua, BIEU_MAU_DIR,
+  dsBieuMau, dsBieuMauCho, taiLenThuMuc, boThuMuc, taoMauDonFile, luongCua,
+};
