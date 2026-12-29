@@ -19,6 +19,7 @@ router.get("/ky", controller.getKyList);
 router.get("/ky/:maKySh", controller.getKetQuaKy);
 router.get("/thong-ke-cac-ky", controller.getThongKeCacKy);
 router.get("/lich-su", controller.getLichSu);
+router.get("/tim-kiem", controller.timKiem);
 // id: CCCD của học viên (mã đăng ký nếu không có CCCD)
 router.get("/anh/:maKySh/:id", controller.getAnh);
 

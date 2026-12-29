@@ -399,6 +399,39 @@ const getLichSu = async ({ soCmt, maDk, loai = null }) => {
   return rows.map((r) => ganBaoLuu(r, r.ngay_sh, lichSuTheoCmt));
 };
 
+const boDau = (s) =>
+  String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase();
+
+/**
+ * Tìm học viên trong tất cả các kỳ (cả ô tô và mô tô) theo tên / CCCD / SBD / mã đăng ký.
+ * Kết quả có kèm bảo lưu (tính theo lịch sử cùng loại xe) và loại xe để mở đúng màn.
+ */
+const timKiemThiSinh = async (q, limit = 200) => {
+  await repository.createTableIfNotExists();
+  const kw = boDau(String(q || "").trim()).replace(/\s+/g, " ");
+  if (kw.length < 2) return { tong: 0, rows: [] };
+  const all = (await repository.getTatCaThiSinh()).map(danhGiaThiSinh);
+  const sbd = /^\d+$/.test(kw) ? Number(kw) : null;
+  const khop = all.filter(
+    (r) =>
+      boDau(r.ho_ten).includes(kw) ||
+      (r.so_cmt || "").includes(kw) ||
+      boDau(r.ma_dk).includes(kw) ||
+      (sbd != null && kw.length <= 4 && r.so_bao_danh === sbd),
+  );
+  const lichSuTheoCmt = nhomTheoCmt(all);
+  const rows = khop.slice(0, limit).map((r) => ({
+    ...ganBaoLuu(r, r.ngay_sh, lichSuTheoCmt),
+    loai: laMoto(r.hang_gplx) ? "moto" : "oto",
+  }));
+  return { tong: khop.length, rows };
+};
+
 // Trả ảnh JPEG; lần đầu chuyển từ JPEG 2000 rồi lưu lại để lần sau khỏi giải mã
 const getAnh = async (maKySh, id) => {
   const row = await repository.getAnh(maKySh, id);
@@ -422,5 +455,6 @@ module.exports = {
   getKetQuaKy,
   getThongKeCacKy,
   getLichSu,
+  timKiemThiSinh,
   getAnh,
 };

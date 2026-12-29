@@ -80,6 +80,15 @@ const getLichSu = async (req, res, next) => {
   }
 };
 
+const timKiem = async (req, res, next) => {
+  try {
+    const data = await service.timKiemThiSinh(req.query.q);
+    return responseHelper.success(res, data, "Tìm kiếm thí sinh thành công");
+  } catch (error) {
+    next(error);
+  }
+};
+
 const getAnh = async (req, res, next) => {
   try {
     const anh = await service.getAnh(req.params.maKySh, req.params.id);
@@ -92,4 +101,4 @@ const getAnh = async (req, res, next) => {
   }
 };
 
-module.exports = { importXml, xemTruocImport, getKyList, getKetQuaKy, getThongKeCacKy, getLichSu, getAnh };
+module.exports = { importXml, xemTruocImport, getKyList, getKetQuaKy, getThongKeCacKy, getLichSu, timKiem, getAnh };

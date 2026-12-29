@@ -252,6 +252,18 @@ const getLichSu = async ({ soCmt, maDk }) => {
 };
 
 // Các lần thi ở kỳ trước của những học viên (theo CCCD) có mặt trong kỳ này
+// Toàn bộ thí sinh mọi kỳ (ô tô + mô tô), không kèm ảnh — dùng cho ô tìm kiếm chung
+const getTatCaThiSinh = async () => {
+  const pool = await connectSQL();
+  const result = await pool.request().query(`
+    SELECT ${COT_THI_SINH}, k.ten_ky_sh, k.ngay_sh
+    FROM sat_hach_thi_sinh ts
+    LEFT JOIN sat_hach_ky k ON k.ma_ky_sh = ts.ma_ky_sh
+    ORDER BY k.ngay_sh DESC, ts.ma_ky_sh DESC, ts.so_bao_danh
+  `);
+  return result.recordset;
+};
+
 const getLichSuTruocKy = async (maKySh) => {
   const pool = await connectSQL();
   const result = await pool.request()
@@ -300,6 +312,7 @@ module.exports = {
   getThiSinhByKy,
   getLichSu,
   getLichSuTruocKy,
+  getTatCaThiSinh,
   getAnh,
   saveAnhJpeg,
 };
