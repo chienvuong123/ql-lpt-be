@@ -71,6 +71,10 @@ module.exports = {
   ktChuyenHang: wrap((req) => keToan.danhSachChuyenHang(req.query), "Lấy danh sách chuyển hạng thành công"),
   ktDuyetChuyenHang: wrap((req) => keToan.duyetChuyenHang(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt chuyển hạng"),
   ktThuPhi: wrap((req) => keToan.thuPhi(req.params.id, req.body, nguoiThaoTac(req)), "Đã xác nhận thu phí"),
+  ktThuGop: wrap((req) => keToan.thuGop(req.body, nguoiThaoTac(req)), "Đã lập phiếu thu gộp"),
+  ktLichSuXuLy: wrap((req) => keToan.lichSuXuLy(req.query)),
+  ktHoanTac: wrap((req) => keToan.hoanTacThu(req.params.id, req.body, nguoiThaoTac(req)), "Đã hoàn tác lần thu"),
+  ktPhieuHoanTac: wrap((req) => keToan.phieuDaHoanTac(req.params.id), "Lấy phiếu đã hoàn tác thành công"),
   // Bảng giá theo thời gian áp dụng (chỉ Phòng Kế toán cài đặt)
   ktBangGia: wrap((req) => service.danhSachBangGia(req.query), "Lấy bảng giá thành công"),
   ktLichSuBangGia: wrap((req) => service.lichSuBangGia(req.query), "Lấy lịch sử bảng giá thành công"),

@@ -133,6 +133,9 @@ const EDITABLE = {
   dau_moi_khai: mssql.NVarChar(255),
   // Mã tính tiền riêng (dòng thêm của bảng giá ô tô, vd C1KM); trống = tự động theo hạng + loại đầu mối
   ma_tinh_tien: mssql.VarChar(30),
+  // CTV nộp hộ (nếu có) + id giáo viên đầu mối trong DS giáo viên
+  ctv: mssql.NVarChar(255),
+  dau_moi_gv_id: mssql.Int,
   ghi_chu: mssql.NVarChar(1000),
   // theo Google Form: "Hạng A1" | "Hạng A - Xe côn tay (A)" | "Hạng A - Xe tay ga (A.02)"
   loai_hinh: mssql.NVarChar(100),
@@ -332,6 +335,11 @@ function ensureTables() {
       IF COL_LENGTH('${TS_TABLE}', 'loai_dau_moi') IS NULL ALTER TABLE ${TS_TABLE} ADD loai_dau_moi VARCHAR(10) NULL;
       IF COL_LENGTH('${TS_TABLE}', 'dau_moi_khai') IS NULL ALTER TABLE ${TS_TABLE} ADD dau_moi_khai NVARCHAR(255) NULL;
       IF COL_LENGTH('${TS_TABLE}', 'ma_tinh_tien') IS NULL ALTER TABLE ${TS_TABLE} ADD ma_tinh_tien VARCHAR(30) NULL;
+      -- CTV (cộng tác viên của thầy nộp hồ sơ hộ) + giáo viên đầu mối (id trong DS giáo viên, phân biệt trùng tên)
+      IF COL_LENGTH('${TS_TABLE}', 'ctv') IS NULL ALTER TABLE ${TS_TABLE} ADD ctv NVARCHAR(255) NULL;
+      IF COL_LENGTH('${TS_TABLE}', 'dau_moi_gv_id') IS NULL ALTER TABLE ${TS_TABLE} ADD dau_moi_gv_id INT NULL;
+      -- Khám theo lịch trung tâm: thời điểm học viên đã nhận phiếu khám
+      IF COL_LENGTH('${TS_TABLE}', 'kham_nhan_phieu_at') IS NULL ALTER TABLE ${TS_TABLE} ADD kham_nhan_phieu_at DATETIME NULL;
       IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = '${CHUYEN_HANG_TABLE}')
       BEGIN
         CREATE TABLE ${CHUYEN_HANG_TABLE} (
@@ -651,6 +659,7 @@ function cleanPayload(data = {}) {
     if (key === "loai_dau_moi" && v && !["LK", "TT", "CBNV"].includes(v.toUpperCase())) v = null;
     if (key === "loai_dau_moi" && v) v = v.toUpperCase();
     if (key === "ma_tinh_tien" && v) v = v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 30) || null;
+    if (key === "dau_moi_gv_id") v = Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null;
     if (key === "tong_thu" && v !== null) {
       const n = Number(String(v).replace(/[^\d]/g, ""));
       v = String(v).replace(/[^\d]/g, "") ? n : null;
@@ -741,6 +750,7 @@ const selectCols = (bang = TABLE) => `
   noi_cap, dien_thoai, email, dia_chi, noi_o_hien_tai, quoc_tich,
   hang, khoa_hoc, dia_diem_hoc, dau_moi, ghi_chu, nguon, nguon_ref,
   loai_hinh, kham_suc_khoe, tong_thu, tien_duoc_chuyen, ly_do_bo_hoc, da_vao_khoa, lop_id, cho_kt_chuyen_hang, loai_dau_moi, dau_moi_khai, ma_tinh_tien,
+  ctv, dau_moi_gv_id, CONVERT(varchar(19), kham_nhan_phieu_at, 120) AS kham_nhan_phieu_at,
   CONVERT(varchar(19), bo_hoc_at, 120) AS bo_hoc_at,
   gplx_hang, gplx_so, CONVERT(varchar(10), gplx_ngay_cap, 23) AS gplx_ngay_cap, can_bo_sung_sau,
   CONVERT(varchar(10), ngay_kham, 23) AS ngay_kham,
@@ -808,15 +818,28 @@ async function layThoiGianThu(pool, hs) {
 // Kế toán đã thu -> khoá các trường ảnh hưởng học phí / đối soát
 const KHOA_KHI_THU = {
   cccd: "CCCD", loai_hinh: "Hạng đăng ký", kham_suc_khoe: "Khám sức khoẻ", ngay_kham: "Ngày khám",
-  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", loai_dau_moi: "Loại hình đầu mối", ma_tinh_tien: "Mã tính tiền",
+  gplx_hang: "GPLX ô tô", gplx_so: "Số GPLX", gplx_ngay_cap: "Ngày cấp GPLX", dau_moi: "Đầu mối tuyển sinh", dau_moi_gv_id: "Đầu mối tuyển sinh", loai_dau_moi: "Loại hình đầu mối", ma_tinh_tien: "Mã tính tiền",
 };
+/** Chuẩn hoá giá trị để so sánh (ngày -> YYYY-MM-DD, null/"" như nhau) */
+function giaTriSoSanh(v) {
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? "" : ngayIso(v);
+  return String(v ?? "").trim().slice(0, 255);
+}
+function ngayIso(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+/** Các trường thực sự đổi so với hồ sơ hiện tại */
+function truongThayDoi(current, data) {
+  return Object.keys(data).filter((k) => giaTriSoSanh(data[k]) !== giaTriSoSanh(current?.[k]));
+}
+/**
+ * Kế toán đã thu: các trường tính tiền bị khoá. Form gửi lại cả các trường này (tự tính lại đầu mối,
+ * ngày khám...) nên KHÔNG báo lỗi mà bỏ qua chúng, giữ nguyên giá trị cũ — các trường khác vẫn lưu bình thường.
+ */
 function chanSuaKhiDaThu(current, data) {
   if (!current?.kt_thu_at) return;
-  const chuan = (v) => String(v ?? "").trim().slice(0, 255);
-  const doi = Object.keys(KHOA_KHI_THU).filter((k) => data[k] !== undefined && chuan(data[k]) !== chuan(current[k]));
-  if (doi.length) {
-    throw httpError(423, `Kế toán đã thu — không sửa được: ${[...new Set(doi.map((k) => KHOA_KHI_THU[k]))].join(", ")}`);
-  }
+  for (const k of Object.keys(KHOA_KHI_THU)) delete data[k];
 }
 
 /** Học viên đã vào lớp đã khai giảng -> dữ liệu hồ sơ bị khoá (kế toán duyệt thu KHÔNG khoá nữa) */
@@ -1242,7 +1265,10 @@ async function update(id, body = {}, nguoi = null, { giuTrangThai = false } = {}
   if (data.dau_moi !== undefined) {
     await ghiNhoDauMoi(pool, data.dau_moi);
   }
-  const changed = await updateFields(pool, id, data);
+  // Chỉ ghi các trường thực sự thay đổi (form gửi lại cả trường không sửa)
+  const doi = truongThayDoi(current, data);
+  const dataDoi = Object.fromEntries(doi.map((k) => [k, data[k]]));
+  const changed = doi.length ? await updateFields(pool, id, dataDoi) : false;
 
   const extra = [];
   const req = pool.request().input("id", mssql.Int, Number(id));
@@ -1250,16 +1276,24 @@ async function update(id, body = {}, nguoi = null, { giuTrangThai = false } = {}
     req.input("dc", mssql.Bit, body.da_doi_chieu_cccd ? 1 : 0);
     extra.push("da_doi_chieu_cccd = @dc");
   }
-  // Sửa hồ sơ đã duyệt => phải duyệt lại
-  if (!giuTrangThai && changed && [TRANG_THAI.DA_DUYET, TRANG_THAI.DA_IN].includes(current.trang_thai) && !current.can_bo_sung_sau) {
-    extra.push(`trang_thai = '${TRANG_THAI.CHO_DUYET}'`, "duyet_at = NULL", "nguoi_duyet = NULL");
+  // Khám theo lịch trung tâm: tích "Đã nhận phiếu" -> lưu thời điểm nhận (bỏ tích -> xoá)
+  const nhanPhieu = body.da_nhan_phieu_kham === undefined ? undefined : !!body.da_nhan_phieu_kham;
+  if (nhanPhieu !== undefined && nhanPhieu !== !!current.kham_nhan_phieu_at) {
+    extra.push(nhanPhieu ? "kham_nhan_phieu_at = GETDATE()" : "kham_nhan_phieu_at = NULL");
   }
+  // Sửa thông tin hồ sơ đã duyệt / đã in: GIỮ NGUYÊN trạng thái (không đẩy về hàng chờ duyệt),
+  // nội dung thay đổi (cũ -> mới) được ghi vào nhật ký hồ sơ.
+  void giuTrangThai;
   if (extra.length) {
     await req.query(`UPDATE ${TABLE} SET ${extra.join(", ")}, updated_at = GETDATE() WHERE id = @id`);
   }
+  if (nhanPhieu !== undefined && nhanPhieu !== !!current.kham_nhan_phieu_at) {
+    await addLog(pool, id, "nhan_phieu_kham", nhanPhieu ? "Học viên đã nhận phiếu khám sức khoẻ" : "Bỏ đánh dấu đã nhận phiếu khám sức khoẻ", nguoi);
+  }
   if (changed) {
-    const fields = Object.keys(data).join(", ");
-    await addLog(pool, id, "cap_nhat", `Cập nhật: ${fields}`, nguoi);
+    const hien = (v) => giaTriSoSanh(v) || "(trống)";
+    const fields = doi.map((k) => (k === "anh_chan_dung" ? k : `${k}: ${hien(current[k])} → ${hien(data[k])}`)).join("; ");
+    await addLog(pool, id, "cap_nhat", `Cập nhật: ${fields}`.slice(0, 1000), nguoi);
     await kiemTraDaBoSung(pool, id, nguoi);
   }
   return getById(id, { withAnh: true });
@@ -1804,7 +1838,10 @@ async function chuyenPhiKham(id, body = {}, nguoi = null) {
   await ensureTables();
   const a = await layHoSo(id);
   canDaDuyet(a, { choBoHoc: true });
-  if (a.kt_thu_at) throw httpError(423, "Kế toán đã thu — không đổi khám sức khoẻ được");
+  // Kế toán đã thu vẫn chuyển được — chỉ khoá khi học viên đã vào khoá học bên Đào tạo
+  if (a.lop_id || a.khai_giang_at) throw httpError(423, "Học viên đã vào khoá học — không chuyển phí khám sức khoẻ được");
+  const khoaVao = await timKhoaDaVao(await connectSQL(), a.cccd);
+  if (khoaVao) throw httpError(423, `Học viên đã vào khoá ${khoaVao} — không chuyển phí khám sức khoẻ được`);
   if (a.kham_suc_khoe !== KHAM_TRUNG_TAM) throw httpError(400, "Học viên không đóng phí khám sức khoẻ tại trung tâm");
   const cfg = await getCauHinh();
   const tp = tinhPhaiThu(a, cfg);

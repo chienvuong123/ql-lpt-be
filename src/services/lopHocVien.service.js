@@ -45,7 +45,8 @@ const COT_LOP = `${HV_COLUMNS}, h.gioi_tinh, h.bo_hoc_at, h.nop_kt_so_tien AS ph
   CONVERT(varchar(10), h.ngay_kham, 23) AS ngay_kham, CONVERT(varchar(16), h.thoi_gian_kham, 120) AS thoi_gian_kham,
   CONVERT(varchar(19), h.khai_giang_at, 120) AS khai_giang_at, CONVERT(varchar(19), h.sat_hach_at, 120) AS sat_hach_at,
   CONVERT(varchar(19), h.hoan_thanh_at, 120) AS hoan_thanh_at, CONVERT(varchar(19), h.updated_at, 120) AS updated_at,
-  CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, h.ghi_chu`;
+  CAST(CASE WHEN h.anh_chan_dung IS NULL OR h.anh_chan_dung = '' THEN 0 ELSE 1 END AS BIT) AS co_anh, h.ghi_chu,
+  h.gplx_hang, h.gplx_so, CONVERT(varchar(10), h.gplx_ngay_cap, 23) AS gplx_ngay_cap`;
 
 const TT_THU = { da_thu: "Đã thu", thu_thieu: "Thu thiếu", chua_thu: "Chưa thu", bo_hoc: "Bỏ học" };
 const TT_DAO_TAO = { cho_khai_giang: "Chờ khai giảng", dang_hoc: "Đang học", da_sat_hach: "Đã sát hạch", hoan_thanh: "Hoàn thành", bo_hoc: "Bỏ học" };
@@ -89,7 +90,7 @@ async function chiTietHocVien(id) {
   const pool = await connectSQL();
   const r = await pool.request().input("id", mssql.Int, Number(id)).query(`
     SELECT ${COT_LOP}, CONVERT(varchar(10), h.ngay_cap_cccd, 23) AS ngay_cap_cccd, h.noi_cap, h.quoc_tich, h.noi_o_hien_tai, h.email,
-      h.nguoi_duyet, CONVERT(varchar(19), h.duyet_at, 120) AS duyet_at, h.trang_thai, h.ly_do_bo_hoc, h.gplx_hang, h.gplx_so,
+      h.nguoi_duyet, CONVERT(varchar(19), h.duyet_at, 120) AS duyet_at, h.trang_thai, h.ly_do_bo_hoc,
       h.chiet_khau, h.tien_duoc_chuyen
     FROM ${TABLE} h WITH (NOLOCK) ${DA_THU_APPLY} WHERE h.id = @id;
 
@@ -203,6 +204,7 @@ async function suaHocVien(id, body = {}, nguoi) {
 // ─── Xuất Excel ─────────────────────────────
 const boDau = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D");
 const fmtNgay = (v) => (v ? String(v).slice(0, 10).split("-").reverse().join("/") : "");
+const fmtGio = (v) => (v ? `${String(v).slice(11, 16)} ${fmtNgay(v)}`.trim() : "");
 
 /**
  * Excel danh sách HV lớp, mỗi dòng gắn ảnh chân dung.
@@ -262,9 +264,17 @@ async function xuatExcel(lopId, opts = {}) {
   const tatCaCot = [
     ["STT", 6, (h, i) => i + 1], ...(kemAnh ? [["Ảnh", 11, () => ""]] : []), ["Mã hồ sơ", 19, (h) => h.ma_ho_so], ["Họ và tên", 26, (h) => h.ho_ten],
     ["Ngày sinh", 12, (h) => fmtNgay(h.ngay_sinh)], ["Giới tính", 9, (h) => h.gioi_tinh || ""], ["CCCD", 15, (h) => h.cccd || ""],
-    ["SĐT", 13, (h) => h.dien_thoai || ""], ["Địa chỉ", 36, (h) => h.dia_chi || ""], ["Hạng", 7, (h) => h.hang || ""],
+    ["SĐT", 13, (h) => h.dien_thoai || ""], ["Địa chỉ", 36, (h) => h.dia_chi || ""],
+    ["Loại hình", 26, (h) => h.loai_hinh || ""], ["Khoá học", 24, (h) => h.khoa_hoc || ""], ["Hạng", 7, (h) => h.hang || ""],
+    // GPLX đã có + khám sức khoẻ (cùng bộ cột bảng Tiếp sinh / Kế toán)
+    ["Hạng GPLX", 10, (h) => h.gplx_hang || ""], ["Số GPLX", 15, (h) => h.gplx_so || ""], ["Ngày cấp GPLX", 13, (h) => fmtNgay(h.gplx_ngay_cap)],
+    ["Khám SK", 30, (h) => (h.kham_suc_khoe ? `${h.kham_suc_khoe}${h.ngay_kham ? ` · ${fmtNgay(h.ngay_kham)}` : ""}` : "")],
     ...(oto ? [["Giáo viên phụ trách", 22, (h) => pc.get(h.id)?.giao_vien || ""], ["Xe tập lái", 13, (h) => pc.get(h.id)?.xe || ""], ["Xe BSTĐ", 13, (h) => pc.get(h.id)?.xe_b1 || ""]] : []),
-    ["Đầu mối", 20, (h) => h.dau_moi || ""], ["Phải thu", 13, (h) => h.phai_thu ?? ""], ["Đã thu", 13, (h) => h.da_thu], ["Còn lại", 13, (h) => h.con_lai],
+    ["Đầu mối", 20, (h) => h.dau_moi || ""], ["Cơ sở", 16, (h) => h.co_so || ""],
+    // cùng bộ cột bảng "Vào khóa"
+    ["Thời gian khai", 17, (h) => fmtGio(h.thoi_gian_khai)], ["Ngày nộp hồ sơ", 17, (h) => fmtGio(h.ngay_nop)],
+    ["Ngày đóng đủ HP", 17, (h) => fmtGio(h.ngay_du_dk)], ["Kế toán duyệt", 20, (h) => h.kt_nguoi_duyet || ""], ["Người tiếp nhận", 20, (h) => h.nguoi_tiep_nhan || ""],
+    ["Phải thu", 13, (h) => h.phai_thu ?? ""], ["Đã thu", 13, (h) => h.da_thu], ["Còn lại", 13, (h) => h.con_lai],
     ["Học phí", 12, (h) => TT_THU[h.trang_thai_thu]], ["Đào tạo", 15, (h) => TT_DAO_TAO[h.trang_thai_dao_tao]], ["Ngày vào lớp", 13, (h) => fmtNgay(h.xep_lop_at)],
     ...(thuMuc ? [["Tên file ảnh", 34, (h, i) => (anh.has(h.id) ? `anh_hoc_vien/${tenFile(h, i)}` : "(chưa có ảnh)")]] : []),
   ];
@@ -292,7 +302,7 @@ async function xuatExcel(lopId, opts = {}) {
   });
   head.height = 24;
 
-  const GIUA = new Set(["STT", "Ảnh", "Ngày sinh", "Giới tính", "Hạng", "Học phí", "Đào tạo", "Ngày vào lớp"]);
+  const GIUA = new Set(["STT", "Ảnh", "Ngày sinh", "Giới tính", "Hạng", "Hạng GPLX", "Ngày cấp GPLX", "Học phí", "Đào tạo", "Ngày vào lớp"]);
   const vien = { style: "thin", color: { argb: "FFD7E5F8" } };
   ds.forEach((h, i) => {
     const row = ws.getRow(5 + i);
