@@ -106,6 +106,9 @@ router.put("/tien-do/lop/:id/ly-thuyet", c.tdLyThuyet); // 1 GV lý thuyết ph�
 router.post("/tien-do/lop/:id/gan-nhom", c.tdGanNhom);
 router.post("/tien-do/lop/:id/tu-dong-ghep", c.tdTuDong);
 router.post("/tien-do/lop/:id/xac-thuc", c.tdXacThuc);
+router.post("/tien-do/lop/:id/duyet-ds", c.tdDuyetDs);
+router.put("/tien-do/lop/:id/lop-ly-thuyet", c.tdLopLyThuyet);
+router.put("/tien-do/lop/:id/gvcn", c.tdGvcn);
 router.get("/tien-do/lop/:id/ung-vien", c.tdUngVien);
 router.post("/tien-do/lop/:id/hoc-vien", c.tdDieuChinhHv);
 router.post("/dau-moi/xoa", c.xoaDauMoi);

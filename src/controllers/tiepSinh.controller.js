@@ -175,6 +175,9 @@ module.exports = {
       return next(err);
     }
   },
+  tdDuyetDs: wrap((req) => tienDo.duyetDs(req.params.id, nguoiThaoTac(req), !!req.body?.huy), "Đã cập nhật duyệt danh sách"),
+  tdLopLyThuyet: wrap((req) => tienDo.lopLyThuyet(req.params.id, req.body), "Đã cập nhật lớp lý thuyết"),
+  tdGvcn: wrap((req) => tienDo.luuGvcn(req.params.id, req.body), "Đã lưu giáo viên chủ nhiệm"),
   tdXacThuc: wrap((req) => tienDo.xacThuc(req.params.id, nguoiThaoTac(req), !!req.body?.huy), "Đã cập nhật xác thực"),
   ocrCccd: wrap((req) => ocr.docAnhCccd(req.files || []), "Đã đọc ảnh CCCD"),
   thongKe: wrap((req) => service.thongKe(req.query), "Lấy thống kê thành công"),

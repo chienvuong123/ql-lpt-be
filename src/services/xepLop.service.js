@@ -646,7 +646,8 @@ function rowKhaiGiang(l) {
 async function danhSachKhaiGiang(query = {}) {
   await ensureTables();
   const pool = await connectSQL();
-  const r = await pool.request().query(`SELECT ${LOP_COLUMNS} FROM ${LOP_TABLE} l ORDER BY l.ngay_khai_giang, l.id`);
+  // Ô tô: sắp theo thời gian tạo khoá (mới tạo trước); mô tô giữ theo ngày khai giảng
+  const r = await pool.request().query(`SELECT ${LOP_COLUMNS} FROM ${LOP_TABLE} l ORDER BY ${query.loai === "oto" ? "l.created_at DESC, l.id DESC" : "l.ngay_khai_giang, l.id"}`);
   // Khai giảng tách 2 màn: loai = "oto" | "moto" -> chỉ lớp của loại xe đó (số liệu cũng tính riêng)
   const all = r.recordset.map(rowKhaiGiang)
     .filter((l) => (query.loai === "oto" ? laHangOTo(l.hang) : query.loai === "moto" ? !laHangOTo(l.hang) : true));
