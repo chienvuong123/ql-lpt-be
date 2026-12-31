@@ -647,6 +647,14 @@ async function taoMauDon(mauReq, hs, cauHinh = {}, { ngay } = {}) {
 const RE_CHAM = /(?:[.…]{3,}|…+)(?:[\s/]*(?:[.…]{2,}|…+))*/g;
 const chuanNhan = (s) => String(s).toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[\s:;,.–-]+$/g, "").replace(/\s+/g, " ").trim();
 const hangHoc = (hs) => ({ B1: "B", B2: "B" })[String(hs.hang || "").toUpperCase()] || hs.hang || "";
+/** Ô tô: hạng đăng ký ghi rõ loại xe — "B - Số tự động" / "B - Số cơ khí" / "C1" */
+function hangHocOto(hs) {
+  const h = String(hs.hang || "").toUpperCase();
+  const lh = String(hs.loai_hinh || "");
+  if (h === "B1" || /số tự động/i.test(lh)) return "B - Số tự động";
+  if (h === "B2" || h === "B" || /số sàn|cơ khí/i.test(lh)) return "B - Số cơ khí";
+  return h || "";
+}
 
 /** Giá trị cho 1 nhãn; ctx.chu_de = "cccd" | "gplx" (nhãn "Cấp ngày", "hạng", "Do" phụ thuộc đang nói về giấy tờ nào) */
 function giaTriNhan(nhanGoc, hs, ctx) {
@@ -661,7 +669,7 @@ function giaTriNhan(nhanGoc, hs, ctx) {
   if (/hạng gplx$/.test(n)) return set("gplx", hs.gplx_hang);
   if (/(gplx|giấy phép lái xe)( số)?$/.test(n)) return set("gplx", hs.gplx_so);
   if (/(cccd|căn cước|định danh|cmnd|chứng minh)[^,]*$/.test(n) && !/ngày/.test(n.split(/cccd|căn cước|định danh|cmnd/).pop())) return set("cccd", hs.cccd);
-  if (/(học|đăng ký|đề nghị)[^,]*hạng$/.test(n)) return hangHoc(hs);
+  if (/(học|đăng ký|đề nghị)[^,]*hạng$/.test(n)) return ctx.oto ? hangHocOto(hs) : hangHoc(hs);
   if (/hạng$/.test(n) && ctx.chu_de === "gplx") return hs.gplx_hang;
   if (/(điện thoại( liên hệ)?|sđt|đt)$/.test(n)) return hs.dien_thoai;
   if (/(khóa|khoá) học$/.test(n)) return hs.khoa_hoc;
@@ -756,6 +764,94 @@ function oCanTich(p, hs) {
   return -1;
 }
 
+const rPrTu = (run) => (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [""])[0];
+const rPrDam = (rPr) => {
+  const bo = rPr.replace(/<w:i\/>|<w:iCs\/>|<w:b\/>|<w:bCs\/>/g, "");
+  return bo ? bo.replace("</w:rPr>", "<w:b/><w:bCs/></w:rPr>") : "<w:rPr><w:b/><w:bCs/></w:rPr>";
+};
+const laDoanTrong = (p) => !textOf(p).trim() && !/<w:drawing|<w:pict|<w:tbl|<w:sectPr|<w:br w:type="page"|<mc:AlternateContent/.test(p);
+const RE_P_DINH = /<w:p(?:\s[^>]*)?>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>/y;
+
+/**
+ * Ô tô: ghi họ tên học viên dưới mọi dòng "(Ký ... họ tên)" / "(Ký và ghi rõ họ, tên)" (trừ "(Ký ghi ..." đã xử lý riêng).
+ * Các đoạn trống liền sau (chỗ ký) được giữ tối đa 3 dòng, sau đó là dòng tên in đậm cùng căn lề với dòng ký.
+ */
+function themTenDuoiDongKy(xml, hoTen) {
+  if (!hoTen) return xml;
+  const re = /<w:p(?:\s[^>]*)?>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>/g;
+  let m;
+  while ((m = re.exec(xml))) {
+    const p = m[0];
+    const t = textOf(p).trim();
+    if (!/^\(\s*ký[\s,][^()]*tên\s*\)$/i.test(t) || /^\(\s*ký ghi /i.test(t)) continue;
+    const pPr = (p.match(/<w:pPr>[\s\S]*?<\/w:pPr>/) || [""])[0];
+    const run = (p.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || []).find((x) => /<w:t[\s>]/.test(x)) || "";
+    const iHet = m.index + p.length;
+    // bỏ các đoạn trống liền sau (tối đa 6) rồi chèn lại 3 dòng trống + dòng tên
+    let j = iHet;
+    for (let k = 0; k < 6; k++) {
+      RE_P_DINH.lastIndex = j;
+      const n = RE_P_DINH.exec(xml);
+      if (!n || !laDoanTrong(n[0])) break;
+      j += n[0].length;
+    }
+    const chen = `<w:p>${pPr}</w:p>`.repeat(3) +
+      `<w:p>${pPr}<w:r>${rPrDam(rPrTu(run))}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
+    xml = xml.slice(0, iHet) + chen + xml.slice(j);
+    re.lastIndex = iHet + chen.length;
+  }
+  return xml;
+}
+
+/**
+ * Ô tô - Phiếu xác nhận: dòng "QLHS   Tổ tiếp sinh   Chữ ký học viên" -> thêm dòng tên học viên ngay dưới "Chữ ký học viên"
+ * (chép dòng ký, phần chữ đứng trước tô trắng để tên thẳng cột), đặt ở đoạn trống cuối của chỗ ký.
+ */
+function themTenChuKyHocVien(xml, hoTen) {
+  if (!hoTen) return xml;
+  const re = /<w:p(?:\s[^>]*)?>(?:(?!<\/w:p>)[\s\S])*?<\/w:p>/g;
+  let m;
+  while ((m = re.exec(xml))) {
+    const p = m[0];
+    if (!/Chữ ký học viên\s*$/.test(textOf(p))) continue;
+    const runs = p.match(/<w:r(?:\s[^>]*)?>[\s\S]*?<\/w:r>/g) || [];
+    const trang = (run, chu) => {
+      const pr = rPrTu(run);
+      const prW = pr ? pr.replace(/<w:color [^>]*\/>/, "").replace("</w:rPr>", '<w:color w:val="FFFFFF"/></w:rPr>') : '<w:rPr><w:color w:val="FFFFFF"/></w:rPr>';
+      return `<w:r>${prW}<w:t xml:space="preserve">${xmlEscape(chu)}</w:t></w:r>`;
+    };
+    let truoc = "";
+    let rPrTen = "";
+    for (const run of runs) {
+      const tt = (run.match(/<w:t(?:\s[^>]*)?>[^<]*<\/w:t>/g) || []).map((x) => x.replace(/<[^>]+>/g, "")).join("").replace(/&amp;/g, "&");
+      const i = tt.indexOf("Chữ");
+      if (i >= 0) {
+        if (i > 0) truoc += trang(run, tt.slice(0, i));
+        rPrTen = rPrTu(run);
+        break;
+      }
+      if (tt) truoc += trang(run, tt);
+    }
+    const pPr = (p.match(/<w:pPr>[\s\S]*?<\/w:pPr>/) || [""])[0];
+    const dongTen = `<w:p>${pPr}${truoc}<w:r>${rPrDam(rPrTen)}<w:t xml:space="preserve">${xmlEscape(hoTen)}</w:t></w:r></w:p>`;
+    // đoạn trống liền sau: giữ lại (trừ đoạn cuối) làm chỗ ký, tên thay vào đoạn trống cuối
+    const iHet = m.index + p.length;
+    const trong = [];
+    let j = iHet;
+    for (let k = 0; k < 8; k++) {
+      RE_P_DINH.lastIndex = j;
+      const n = RE_P_DINH.exec(xml);
+      if (!n || !laDoanTrong(n[0])) break;
+      trong.push(n[0]);
+      j += n[0].length;
+    }
+    const chen = trong.length >= 2 ? trong.slice(0, -1).join("") + dongTen : `<w:p>${pPr}</w:p>`.repeat(3) + dongTen;
+    xml = xml.slice(0, iHet) + chen + xml.slice(j);
+    re.lastIndex = iHet + chen.length;
+  }
+  return xml;
+}
+
 /** In 1 file Word trong thư mục biểu mẫu của luồng HV, tự điền thông tin */
 async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   const ds = await dsBieuMau(luongCua(hs));
@@ -764,7 +860,9 @@ async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   const buf = fs.readFileSync(path.join(ds.dir, m.file));
   const zip = await JSZip.loadAsync(buf);
   let xml = await zip.file("word/document.xml").async("string");
-  const ctx = { chu_de: "cccd", ngayLam: docNgayLamDon(ngay, hs), tien: hocPhi(hs, cauHinh) || null };
+  // Ô tô: bỏ trống ngày làm đơn + giá tiền hợp đồng (HV / kế toán tự ghi), hạng ghi rõ loại xe, không in QR
+  const oto = luongCua(hs) === "oto";
+  const ctx = { chu_de: "cccd", oto, ngayLam: oto ? null : docNgayLamDon(ngay, hs), tien: oto ? null : hocPhi(hs, cauHinh) || null };
   let benA = false;
   xml = xml.replace(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g, (p) => {
     if (/<w:txbxContent/.test(p)) return p;
@@ -789,7 +887,10 @@ async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   });
   xml = oVuongUnicode(xml);
   if (xml.includes("(Ký ghi ")) xml = themTenDuoiChuKy(xml, hs.ho_ten);
-  if (/đề nghị|de nghi/i.test(m.file)) xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
+  if (oto) {
+    xml = themTenDuoiDongKy(xml, hs.ho_ten);
+    xml = themTenChuKyHocVien(xml, hs.ho_ten);
+  } else if (/đề nghị|de nghi/i.test(m.file)) xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
   zip.file("word/document.xml", xml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   const safe = String(hs.ho_ten || "hoc-vien").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D")
