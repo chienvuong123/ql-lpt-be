@@ -852,6 +852,22 @@ function themTenChuKyHocVien(xml, hoTen) {
   return xml;
 }
 
+/**
+ * Bảng đã đặt "không viền" ở cấp bảng (vd bảng chữ ký) nhưng dùng kiểu "Table Grid": Word không vẽ khung, còn trình duyệt
+ * (docx-preview) lại lấy viền của kiểu bảng cho từng ô -> hiện khung. Ghi rõ "không viền" cho từng ô của các bảng đó.
+ */
+function boVienBangKhongVien(xml) {
+  const NONE = '<w:tcBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tcBorders>';
+  return xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, (tbl) => {
+    const tb = (tbl.match(/<w:tblPr>[\s\S]*?<\/w:tblPr>/) || [""])[0];
+    const vien = (tb.match(/<w:tblBorders>([\s\S]*?)<\/w:tblBorders>/) || [])[1];
+    if (!vien || /w:val="(?!none|nil)[^"]+"/.test(vien) || /<w:tbl>/.test(tbl.slice(5))) return tbl;
+    return tbl
+      .replace(/<w:tcPr>([\s\S]*?)<\/w:tcPr>/g, (m, a) => (/<w:tcBorders>/.test(a) ? m : `<w:tcPr>${a.replace(/(<w:tcW [^>]*\/>)/, `$1${NONE}`)}${/<w:tcW /.test(a) ? "" : NONE}</w:tcPr>`))
+      .replace(/<w:tc>(?!<w:tcPr>)/g, `<w:tc><w:tcPr>${NONE}</w:tcPr>`);
+  });
+}
+
 /** In 1 file Word trong thư mục biểu mẫu của luồng HV, tự điền thông tin */
 async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   const ds = await dsBieuMau(luongCua(hs));
@@ -888,6 +904,7 @@ async function taoMauDonFile(tenFile, hs, cauHinh = {}, { ngay } = {}) {
   xml = oVuongUnicode(xml);
   if (xml.includes("(Ký ghi ")) xml = themTenDuoiChuKy(xml, hs.ho_ten);
   if (oto) {
+    xml = boVienBangKhongVien(xml);
     xml = themTenDuoiDongKy(xml, hs.ho_ten);
     xml = themTenChuKyHocVien(xml, hs.ho_ten);
   } else if (/đề nghị|de nghi/i.test(m.file)) xml = await chenQrMaHoSo(zip, xml, hs.ma_ho_so);
