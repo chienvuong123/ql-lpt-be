@@ -37,6 +37,7 @@ router.post("/ke-toan/bang-gia", c.ktThemBangGia);
 router.put("/ke-toan/bang-gia/:id", c.ktSuaBangGia);
 router.delete("/ke-toan/bang-gia/:id", c.ktXoaBangGia);
 router.get("/ke-toan/dot", c.ktDot);
+router.get("/ke-toan/dot-phieu-thu", c.ktPhieuThuDot);
 router.get("/ke-toan/dot/:id", c.ktChiTietDot);
 router.post("/ke-toan/dot/:id/duyet", c.ktDuyetDot);
 router.post("/ke-toan/dot/:id/duyet-bo-hoc", c.ktDuyetBoHoc);

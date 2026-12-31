@@ -65,6 +65,7 @@ module.exports = {
   ktSoPhieu: wrap(() => keToan.xemSoPhieu(), "Lấy số phiếu thu thành công"),
   ktChiTiet: wrap((req) => keToan.chiTiet(req.params.id), "Lấy thông tin học viên thành công"),
   ktDot: wrap((req) => keToan.danhSachDot(req.query), "Lấy danh sách đợt gửi thành công"),
+  ktPhieuThuDot: wrap((req) => keToan.phieuThuCacDot(req.query), "Lấy phiếu thu đã thu thành công"),
   ktChiTietDot: wrap((req) => keToan.chiTietDot(req.params.id, req.query), "Lấy đợt gửi thành công"),
   ktDuyetDot: wrap((req) => keToan.duyetDot(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt thu"),
   ktDuyetBoHoc: wrap((req) => keToan.duyetBoHoc(req.params.id, req.body, nguoiThaoTac(req)), "Đã duyệt học viên bỏ học"),

@@ -895,6 +895,39 @@ async function chiTietDot(id, query = {}) {
 }
 
 /**
+ * Phiếu thu đã thu của MỌI đợt theo bên gửi (tiep_sinh | dao_tao) — để chọn in / xuất lại phiếu,
+ * không phụ thuộc đợt đang xem. Mỗi dòng = học viên có phiếu thu, kèm _dot (đợt gửi của học viên).
+ */
+async function phieuThuCacDot(query = {}) {
+  await ensureTables();
+  const pool = await connectSQL();
+  const nguon = query.nguon === "dao_tao" ? "dao_tao" : "tiep_sinh";
+  const loai = locLoaiTs(query.loai, "h.hang");
+  const andLoai = loai ? ` AND ${loai}` : "";
+  const trongDot = `h.nop_kt_dot IN (SELECT id FROM ${NOP_KT_TABLE} WHERE ISNULL(nguon, 'tiep_sinh') = @ng)`;
+  const [dots, r, cfg, ph] = await Promise.all([
+    pool.request().input("ng", mssql.VarChar(20), nguon).query(`
+      SELECT id, ISNULL(ma_dot, CONCAT('TS', FORMAT(created_at, 'yyMMddHHmmss'))) AS ma_dot, ISNULL(nguon, 'tiep_sinh') AS nguon, nguoi, ghi_chu,
+        CONVERT(varchar(10), tu_ngay, 23) AS tu_ngay, CONVERT(varchar(10), den_ngay, 23) AS den_ngay,
+        CONVERT(varchar(19), created_at, 120) AS created_at
+      FROM ${NOP_KT_TABLE} WITH (NOLOCK) WHERE ISNULL(nguon, 'tiep_sinh') = @ng`),
+    pool.request().input("ng", mssql.VarChar(20), nguon).query(`
+      SELECT ${DOT_COLUMNS} FROM ${TABLE} h WITH (NOLOCK)
+      WHERE ${trongDot}${andLoai} AND EXISTS (SELECT 1 FROM ${PHIEU_TABLE} p WITH (NOLOCK) WHERE p.ho_so_id = h.id)
+      ORDER BY h.id`),
+    getCauHinh(),
+    pool.request().input("ng", mssql.VarChar(20), nguon).query(`
+      SELECT p.id, p.ho_so_id, p.so_phieu, p.so_tien, p.hinh_thuc, p.ghi_chu, p.nguoi_thu, p.chi_tiet, CONVERT(varchar(19), p.created_at, 120) AS created_at
+      FROM ${PHIEU_TABLE} p WITH (NOLOCK) JOIN ${TABLE} h WITH (NOLOCK) ON h.id = p.ho_so_id
+      WHERE ${trongDot}${andLoai} ORDER BY p.id DESC`),
+  ]);
+  const dotTheoId = new Map(dots.recordset.map((d) => [d.id, d]));
+  const phieu = ph.recordset.map((p) => ({ ...p, chi_tiet: docChiTietPhieu(p) }));
+  const data = r.recordset.map((hs) => ({ ...rowDot(hs, cfg, phieu, hs.nop_kt_dot), _dot: dotTheoId.get(hs.nop_kt_dot) || null }));
+  return { data };
+}
+
+/**
  * Kế toán duyệt thu các học viên đã chọn trong đợt: chốt số phải thu, lập phiếu thu các khoản được tích
  * (body.khoan — mặc định tất cả), khoản chưa tích -> còn nợ (công nợ). Khoá dữ liệu hồ sơ bên tiếp sinh. Trả về phiếu để in.
  */
@@ -1272,4 +1305,4 @@ async function phieuDaHoanTac(hoSoId) {
   return r.recordset;
 }
 
-module.exports = { lichSuXuLy, hoanTacThu, thuGop, phieuDaHoanTac, demCanXuLy, danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, duyetDot, duyetBoHoc, danhSachChuyenHang, duyetChuyenHang, HINH_THUC };
+module.exports = { lichSuXuLy, hoanTacThu, thuGop, phieuDaHoanTac, demCanXuLy, danhSach, thongKe, xemSoPhieu, chiTiet, thuPhi, datChietKhau, danhSachDot, chiTietDot, phieuThuCacDot, duyetDot, duyetBoHoc, danhSachChuyenHang, duyetChuyenHang, HINH_THUC };
