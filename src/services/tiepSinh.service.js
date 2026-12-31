@@ -1233,6 +1233,7 @@ async function create(body = {}, nguoi = null) {
     }
     if (body.vao_khoa) await danhDauVaoKhoa(pool, existing.id, nguoi);
     await addLog(pool, existing.id, "cap_nhat", "Quét CCCD - gộp vào hồ sơ đã có", nguoi);
+    await ghiNhanPhieuKham(pool, existing.id, body, nguoi);
     return { ...(await getById(existing.id, { withAnh: true })), da_ton_tai: true };
   }
 
@@ -1243,7 +1244,16 @@ async function create(body = {}, nguoi = null) {
   }
   await addLog(pool, id, "tao_moi", body.vao_khoa ? "Nhập DS hàng loạt (Vào khóa)" : "NV tiếp sinh nhập hồ sơ", nguoi);
   if (body.vao_khoa) await danhDauVaoKhoa(pool, id, nguoi);
+  await ghiNhanPhieuKham(pool, id, body, nguoi);
   return getById(id, { withAnh: true });
+}
+
+/** Hồ sơ mới: NV đã tích "Đã nhận phiếu" khám SK trước khi lưu -> ghi thời điểm nhận (chỉ khi chưa có) */
+async function ghiNhanPhieuKham(pool, id, body, nguoi) {
+  if (!body.da_nhan_phieu_kham) return;
+  const r = await pool.request().input("id", mssql.Int, Number(id))
+    .query(`UPDATE ${TABLE} SET kham_nhan_phieu_at = GETDATE() WHERE id = @id AND kham_nhan_phieu_at IS NULL`);
+  if (r.rowsAffected[0]) await addLog(pool, id, "nhan_phieu_kham", "Học viên đã nhận phiếu khám sức khoẻ", nguoi);
 }
 
 /** Nhập DS hàng loạt ở màn Vào khóa: đưa thẳng vào danh sách xếp lớp (không chờ kế toán thu phí) */
